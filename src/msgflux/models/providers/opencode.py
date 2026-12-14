@@ -15,6 +15,7 @@ from typing import Any, ClassVar, Dict, Optional
 from uuid import uuid4
 
 from msgflux.chat_messages import ChatMessages
+from msgflux.core.dotdict import dotdict
 from msgflux.models.chat_api import PreparedChatRequest
 from msgflux.models.chat_capabilities import (
     ChatAPIModeCapabilities,
@@ -37,6 +38,13 @@ from msgflux.models.reasoning import (
 from msgflux.models.registry import register_model
 from msgflux.models.session import session_extra_headers
 from msgflux.models.sse import aiter_sse_json, iter_sse_json
+from msgflux.models.system_one import SystemOneHTTPModel
+from msgflux.models.system_one_api import (
+    PreparedSystemOneRequest,
+    SystemOneAPIAdapter,
+    decode_answer_map,
+    normalize_questions,
+)
 from msgflux.runtime.context import get_thread_id
 
 # OpenCode's Google gateway mounts Interactions below the ``v1beta``
@@ -637,4 +645,128 @@ class OpenCodeZenChatCompletion(
     _gemini_interactions_backend = _OpenCodeZenGeminiInteractions
 
 
-__all__ = ["OpenCodeGoChatCompletion", "OpenCodeZenChatCompletion"]
+__all__ = [
+    "OpenCodeGoChatCompletion",
+    "OpenCodeGoSystemOne",
+    "OpenCodeZenChatCompletion",
+    "OpenCodeZenSystemOne",
+]
+
+
+class _OpenCodeSystemOneAPI(SystemOneAPIAdapter):
+    """OpenCode gateway System One wire protocol (TypeSafe-compatible)."""
+
+    name = "opencode_systemone"
+    endpoint = "/v1/systemone"
+    session_header = "x-opencode-session"
+
+    def prepare_request(
+        self,
+        owner: Any,
+        *,
+        state: Any,
+        questions: Mapping[str, Any],
+        extra_body: Mapping[str, Any] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> PreparedSystemOneRequest:
+        normalized = normalize_questions(questions)
+        headers = {
+            **session_extra_headers(self.session_header),
+            **{str(k): str(v) for k, v in (extra_headers or {}).items()},
+        }
+        params: Dict[str, Any] = {
+            "model": owner.model_id,
+            "state": state,
+            "questions": {
+                name: question.to_dict() for name, question in normalized.items()
+            },
+            "extra_headers": headers,
+        }
+        if extra_body:
+            params["extra_body"] = dict(extra_body)
+        return PreparedSystemOneRequest(
+            api=self.name,
+            endpoint=self.endpoint,
+            params=params,
+        )
+
+    def decode_response(
+        self,
+        owner: Any,
+        payload: Any,
+        *,
+        questions: Mapping[str, Any],
+    ) -> dotdict:
+        if not isinstance(payload, Mapping):
+            raise ValueError("OpenCode System One response must be a JSON object")
+        answers = decode_answer_map(payload.get("answers"), questions)
+        return dotdict(
+            {
+                "answers": answers,
+                "model": payload.get("model") or owner.model_id,
+                "usage": payload.get("usage"),
+            }
+        )
+
+
+class _OpenCodeSystemOneMixin:
+    """Shared System One endpoint derivation for OpenCode gateways."""
+
+    session_header: ClassVar[str] = "x-opencode-session"
+
+    @staticmethod
+    def _systemone_base_url(base_url: str) -> str:
+        base = str(base_url).strip().rstrip("/")
+        openai_suffix = "/openai/v1"
+        if base.endswith(openai_suffix):
+            return f"{base[: -len(openai_suffix)]}/systemone"
+        if base.endswith("/v1"):
+            return base[: -len("/v1")].rstrip("/")
+        return base
+
+    def __init__(
+        self,
+        model_id: str,
+        *,
+        base_url: Optional[str] = None,
+        **kwargs: Any,
+    ):
+        resolved = base_url if base_url is not None else self._get_base_url()
+        super().__init__(
+            model_id,
+            base_url=self._systemone_base_url(resolved),
+            **kwargs,
+        )
+
+
+@register_model
+class OpenCodeGoSystemOne(
+    _OpenCodeGoConfig,
+    _OpenCodeSystemOneMixin,
+    SystemOneHTTPModel,
+):
+    """OpenCode Go System One decision models.
+
+    ``POST /inference/go/systemone/v1/systemone`` with the TypeSafe-compatible
+    envelope. Uses ``OPENCODE_GO_API_KEY`` and the shared ``x-opencode-session``
+    routing header/User-Agent identity.
+    """
+
+    api_adapter = _OpenCodeSystemOneAPI()
+
+
+@register_model
+class OpenCodeZenSystemOne(
+    _OpenCodeZenConfig,
+    _OpenCodeSystemOneMixin,
+    SystemOneHTTPModel,
+):
+    """OpenCode Zen (Console) System One decision models.
+
+    ``POST /inference/systemone/v1/systemone`` with the TypeSafe-compatible
+    envelope. Serves ``jev-1.14``, ``jev-1.13``, ``gpt-6-luna-decision``, and
+    ``gemini-decision-1`` (text, images, audio, video, PDFs as chat-style
+    state parts). Uses ``OPENCODE_ZEN_API_KEY``.
+    """
+
+    api_adapter = _OpenCodeSystemOneAPI()

@@ -12,6 +12,7 @@ from msgflux.models.types import (
     ImageTextToImageModel,
     ModerationModel,
     SpeechToTextModel,
+    SystemOneModel,
     TextClassifierModel,
     TextEmbedderModel,
     TextRerankerModel,
@@ -96,6 +97,17 @@ class Model:
     @classmethod
     def speech_to_text(cls, model_path: str, **kwargs) -> SpeechToTextModel:
         return cls._create_model("speech_to_text", model_path, **kwargs)
+
+    @classmethod
+    def system_one(cls, model_path: str, **kwargs) -> SystemOneModel:
+        """Create a System One decision model client.
+
+        Args:
+            model_path:
+                ``provider/model_id`` path (e.g. ``typesafe/jev-latest``,
+                ``openai/gpt-6-luna``, ``gemini/gemini-decision-1``).
+        """
+        return cls._create_model("system_one", model_path, **kwargs)
 
     @classmethod
     def text_classifier(cls, model_path: str, **kwargs) -> TextClassifierModel:
