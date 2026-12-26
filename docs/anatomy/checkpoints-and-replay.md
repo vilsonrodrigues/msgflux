@@ -314,10 +314,12 @@ parameterized `IN` query. The manifest determines occurrence order.
 Both checkpoint stores verify each manifest segment's content hash before
 decoding it. For ordinary entries containing only `item_id` and `item_ref`,
 a typed msgspec JSON decoder checks the page shape, entry bounds and
-identifiers. The reader accepts this result only if encoding it reproduces
-the exact segment bytes. Otherwise the original JSON parser checks for
-duplicate keys and preserves extension fields. Parent references and chain
-counts remain subject to the same checks on both paths.
+identifiers. Every required field contributes one colon to the JSON bytes.
+When the count matches the required fields exactly, there is no room for
+an extra or duplicate key. Colons in strings can increase the count, so
+the reader checks ambiguous pages by re-encoding them. If the bytes differ,
+the original parser checks for duplicate keys and preserves extensions.
+Parent references and chain counts remain subject to the same checks on both paths.
 
 For a snapshot limited to recent turns, SQLite walks the manifest from
 newest to oldest within a single read transaction. It skips entries through

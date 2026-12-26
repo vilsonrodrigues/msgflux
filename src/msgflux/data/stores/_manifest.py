@@ -415,15 +415,19 @@ def _read_page(ref: str, read_page: ReadPage) -> Dict[str, Any]:
             f"expected {ref!r}, computed {actual!r}"
         )
 
-    # The common two-key entries decode straight to ordinary dictionaries.
-    # Require an exact round trip: a typed decoder can drop extension fields
-    # or collapse duplicate keys. Let the strict parser handle either case.
     try:
         segment = _SEGMENT_DECODER.decode(raw)
     except msgspec.DecodeError:
         pass
     else:
-        if msgspec.json.encode(segment) == raw:
+        # The typed decoder requires every field. Each extra or duplicate
+        # key adds at least one colon beyond those required by the schema.
+        # Colons inside strings can only increase the count, so ambiguous
+        # pages still require an exact round trip or the strict parser.
+        required = len(_Segment.__required_keys__) + len(
+            _Occurrence.__required_keys__
+        ) * len(segment["entries"])
+        if raw.count(b":") == required or msgspec.json.encode(segment) == raw:
             if segment["parent"] is not None:
                 _validate_ref(segment["parent"])
             return segment
