@@ -171,6 +171,12 @@ SELECT item FROM checkpoint_message_items
 WHERE namespace=? AND thread_id=? AND item_ref=?
 """
 
+_SELECT_ITEM_BATCH = """\
+SELECT refs.value, m.item FROM json_each(?) AS refs
+CROSS JOIN checkpoint_message_items AS m
+WHERE m.namespace=? AND m.thread_id=? AND m.item_ref=refs.value
+"""
+
 _SELECT_MANIFEST_SEGMENT = """\
 SELECT data FROM checkpoint_manifest_segments
 WHERE namespace=? AND thread_id=? AND segment_ref=?
@@ -1306,6 +1312,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         self._conn = sqlite3.connect(
             path, check_same_thread=False, factory=_CheckpointConnection
         )
+        self._has_json_each = True
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute(f"PRAGMA synchronous={mode}")
         self._conn.execute("PRAGMA foreign_keys=ON")
@@ -1948,11 +1955,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     ) -> Iterator[Dict[str, Any]]:
         """Yield restored items while validating payloads in bounded batches.
 
-        The manifest is walked in manifest order, but rows are fetched by an
-        indexed ``item_ref IN (...)`` query per batch instead of one query per
-        occurrence. Each referenced payload is still deserialized and restored,
-        so malformed data and wrong payload shapes fail identically
-        to the unbatched path. No full old timeline is accumulated.
+        Fetch distinct payloads with one indexed query per batch. Decode
+        each occurrence independently in manifest order so malformed data
+        and wrong payload shapes fail as in the unbatched path. No full old
+        timeline is accumulated.
         """
         owned = self._owns_decoded_items()
         for batch in self._item_batches(item_entries, batch_size):
@@ -2000,6 +2006,20 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         return dict(self._item_rows(namespace, thread_id, refs))
 
     def _item_rows(self, namespace: str, thread_id: str, refs: List[str]):
+        # Drive indexed lookups from the already distinct keys. IN builds
+        # another temporary index for multiple bound parameters.
+        if len(refs) > 1 and self._has_json_each:
+            keys = msgspec.json.encode(refs).decode()
+            # Older SQLite JSON readers can truncate strings at embedded NULs.
+            if r"\u0000" not in keys:
+                try:
+                    return self._conn.execute(
+                        _SELECT_ITEM_BATCH, (keys, namespace, thread_id)
+                    )
+                except sqlite3.OperationalError as exc:
+                    if str(exc) != "no such table: json_each":
+                        raise
+                    self._has_json_each = False
         placeholders = ",".join("?" * len(refs))
         return self._conn.execute(
             "SELECT item_ref, item FROM checkpoint_message_items "  # noqa: S608 - only `?` placeholders
@@ -2014,7 +2034,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         refs: List[str],
         item_text: Collection[str],
     ) -> None:
-        # The scoped IN query returns only requested keys, once per primary key.
+        # The scoped query returns only requested keys, once per primary key.
         if len(item_text) == len(refs):
             return
         for item_ref in refs:
