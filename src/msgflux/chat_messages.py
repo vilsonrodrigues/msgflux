@@ -406,7 +406,7 @@ class ChatMessages:
         # A custom reasoning extractor must see even the oldest records.
         if not native_reasoning or not sharing or window is None:
             proof = None
-        start = proof.through if proof is not None else 0
+        start, turns = proof.counts if proof is not None else (0, 0)
         for index in range(start, len(items)):
             item = items[index]
             if type(item) is not dict:
@@ -417,6 +417,9 @@ class ChatMessages:
                     return None
                 seen.add(uid)
             kind = item.get("type")
+            turns += (
+                proof is not None and kind == "turn" and self._native_turn_start(item)
+            )
             # Native normalization keeps this text and role verbatim. No need
             # to compare the already detached provider state recursively.
             if kind in _PASSTHROUGH_ITEMS or (
@@ -437,7 +440,7 @@ class ChatMessages:
             ):
                 return None
         if proof is not None:
-            proof.through = len(items)
+            proof.counts = (len(items), turns)
         return window if seen is None else seen
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ChatMessages:
@@ -614,8 +617,22 @@ class ChatMessages:
             and isinstance(item.get("turn_id"), str)
         )
 
+    _native_turn_start = _is_turn_start
+
     def _turn_count(self) -> int:
-        return sum(1 for item in self._owned_items if self._is_turn_start(item))
+        counts = self._prefix.restored_counts
+        if (
+            counts is None
+            or not self._prefix.exclusive
+            or self._is_turn_start is not ChatMessages._native_turn_start
+        ):
+            return sum(1 for item in self._owned_items if self._is_turn_start(item))
+        start, turns = counts
+        # Include the records appended since the last shared stream.
+        for index in range(start, len(self._owned_items)):
+            if self._is_turn_start(self._owned_items[index]):
+                turns += 1
+        return turns
 
     def _last_turn_start(self) -> int | None:
         for index in range(len(self._owned_items) - 1, -1, -1):

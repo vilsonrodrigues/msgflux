@@ -472,3 +472,82 @@ async def test_observation_only_takes_ownership_of_fresh_history(
         assert store.load_latest_run("agent", "thread") == expected
     finally:
         await agent.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "edit", "custom", "database", "reopen"])
+async def test_private_restore_reuses_verified_ids_and_turn_starts(
+    tmp_path, monkeypatch, change
+):
+    from msgflux.data.stores._manifest import MANIFEST_PAGE_SIZE
+
+    path = tmp_path / "turns.db"
+    store = SQLiteCheckpointStore(path)
+    messages = ChatMessages(namespace="agent", thread_id="thread")
+    messages.begin_turn(turn_id="one")
+    for _ in range(MANIFEST_PAGE_SIZE):
+        messages.add_user("history")
+    messages.end_turn()
+    state = messages._to_state()
+    state["items"][0]["index"] = 500
+    first = store.commit_state(
+        "agent",
+        "thread",
+        "run",
+        {"messages": state, "status": "completed", "runtime": {}},
+        expected_revision=0,
+    )
+    history = store._last_history
+    assert (
+        messages._validated_stream_ids(
+            state["items"],
+            sharing=True,
+            window=("z", None),
+            proof=history.stream_format,
+        )
+        is not None
+    )
+    assert history.stream_format.counts == (len(messages), 1)
+    suffix = ChatMessages()
+    suffix.begin_turn(turn_id="two")
+    suffix.end_turn()
+    store.append_state(
+        "agent", "thread", "run", suffix._to_state()["items"], base=first.base
+    )
+    if change == "database":
+        store._conn.execute("CREATE TABLE changed (value INTEGER)")
+        store._conn.execute("INSERT INTO changed VALUES (1)")
+        store._conn.commit()
+    elif change == "reopen":
+        store.close()
+        store = SQLiteCheckpointStore(path)
+
+    calls = []
+    original = ChatMessages._restore_item_ids
+
+    def observe(self, items):
+        calls.append(len(items))
+        return original(self, items)
+
+    monkeypatch.setattr(ChatMessages, "_restore_item_ids", observe)
+    if change != "custom":
+        monkeypatch.setattr(ChatMessages, "_native_restore_ids", observe)
+    agent = Agent(name="agent", model=_CountingModel(), checkpoint_store=store)
+    try:
+        restored = await _restore_history(agent, resume=False, asynchronous=True)
+        verified = change in {"none", "edit"}
+        assert calls == ([] if verified else [len(restored)])
+        assert restored._prefix.restored_counts == (
+            (len(messages), 1) if verified else None
+        )
+        assert restored._turn_count() == 2
+        if change == "edit":
+            restored[0]["event"] = "interrupt"
+            assert restored._prefix.restored_counts is None
+        expected = 1 if change == "edit" else 2
+        assert restored.begin_turn() == f"turn_{expected + 1}"
+        assert restored._turn_count() == expected + 1
+        assert restored[-1]["index"] == expected
+    finally:
+        await agent.aclose()
+        store.close()

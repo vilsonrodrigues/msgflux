@@ -1166,9 +1166,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 # A resumable hash requires the exact previous history.
                 # Copy the count so a late reader cannot certify a sibling.
                 StreamFormat(
-                    previous.stream_format.through
+                    previous.stream_format.counts
                     if previous is not None and previous.base == old_base
-                    else 0
+                    else (0, 0)
                 ),
             )
         return _PublishedAppend(
@@ -1729,6 +1729,12 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             and self._history_is_current(history)
         ):
             self._committed_history_digest(history.base, owner=prefix)
+            archive = self._verified_archive
+            prefix.restored_counts = (
+                history.stream_format.counts
+                if archive is not None and archive.base is history.base
+                else None
+            )
         elif prefix is not None and history is None:
             prefix.restore_token = self._remember_restored_manifest(
                 namespace, thread_id, normalized_messages
@@ -2585,9 +2591,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     self._conn.total_changes,
                     self._data_version(),
                     StreamFormat(
-                        previous.stream_format.through
+                        previous.stream_format.counts
                         if previous is not None and previous.manifest is prefix
-                        else 0
+                        else (0, 0)
                     ),
                 )
                 if hash_state is not None and commit_base is not None

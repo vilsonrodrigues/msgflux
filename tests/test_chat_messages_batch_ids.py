@@ -451,7 +451,7 @@ def test_stream_copy_honors_custom_reasoning_methods(monkeypatch, method, verifi
     window = None
     if verified:
         messages._stream_baseline = messages._to_state()
-        window = (messages._prefix.saved, ("r", None), StreamFormat(1))
+        window = (messages._prefix.saved, ("r", None), StreamFormat((1, 0)))
     if method == "_extract_reasoning_content":
         monkeypatch.setattr(ChatMessages, method, lambda self, item: "changed")
     else:
@@ -582,7 +582,7 @@ def test_shared_stream_format_stops_before_legacy_suffix():
         ]
     )
     messages._stream_baseline = messages._to_state()
-    proof = StreamFormat(1)
+    proof = StreamFormat((1, 0))
     cloned = messages._copy_for_stream(
         stream_window=(messages._prefix.saved, ("b", None), proof)
     )
@@ -597,7 +597,7 @@ def test_shared_stream_only_inspects_unverified_suffix(monkeypatch):
 
     messages = _private_checkpoint([_reasoning(), _message("next", item_id="s")])
     messages._stream_baseline = messages._to_state()
-    proof = StreamFormat(1)
+    proof = StreamFormat((1, 0))
     checked = []
     original = chat_messages._PASSTHROUGH_ITEMS
 

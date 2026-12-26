@@ -2281,8 +2281,20 @@ class AgentConversationMixin:
         if latest is None:
             return messages, vars, model_preference
 
+        verified = (
+            prefix is not None
+            and prefix.restored_counts is not None
+            and ChatMessages._hydrate_state is ChatMessages._hydrate_implementation
+            and ChatMessages._restore_item_ids is ChatMessages._native_restore_ids
+        )
         result = self._restore_thread_history(
-            latest, thread_id, namespace, vars, model_preference, owned=owned
+            latest,
+            thread_id,
+            namespace,
+            vars,
+            model_preference,
+            owned=owned,
+            **({"verified_ids": True} if verified else {}),
         )
 
         restored = result[0]
@@ -2296,14 +2308,29 @@ class AgentConversationMixin:
             restored._prefix.restore_token = prefix.restore_token
             if prefix.saved is not None and len(restored) == prefix.saved[0]:
                 restored._prefix.saved = prefix.saved
+                restored._prefix.restored_counts = (
+                    prefix.restored_counts if verified else None
+                )
         return result
 
     def _restore_thread_history(
-        self, latest, thread_id, namespace, vars, model_preference, *, owned: bool
+        self,
+        latest,
+        thread_id,
+        namespace,
+        vars,
+        model_preference,
+        *,
+        owned: bool,
+        verified_ids: bool = False,
     ):
         messages_state = self._messages_for_restore(latest, owned=owned)
         restored = ChatMessages()
-        restored._hydrate_state(messages_state, take_ownership=owned)
+        restored._hydrate_state(
+            messages_state,
+            take_ownership=owned,
+            **({"_verified_ids": True} if verified_ids else {}),
+        )
         restored.configure_thread(thread_id=thread_id, namespace=namespace)
 
         restored_model_preference = (
