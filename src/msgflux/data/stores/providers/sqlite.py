@@ -61,6 +61,7 @@ from typing import (
     NamedTuple,
 )
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 import msgspec
 
@@ -233,6 +234,10 @@ _MAX_VERIFIED_ID_LENGTH = 128
 _HISTORY_PROOF_LENGTH = hashlib.sha256().digest_size * 2
 
 
+class _RestoreToken(msgspec.Struct, frozen=True, weakref=True, eq=False):
+    """Opaque identity held only by the private timeline and its pending write."""
+
+
 class _RestoredManifest(msgspec.Struct, frozen=True):
     """One completed private read, without retaining decoded messages."""
 
@@ -243,7 +248,6 @@ class _RestoredManifest(msgspec.Struct, frozen=True):
     changes: int
     data_version: int
     proof: str | None
-    token: object
 
 
 class _VerifiedArchive(msgspec.Struct, frozen=True):
@@ -1298,6 +1302,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         self._base_cache: Dict[tuple[str, str, str], tuple[bytes, CheckpointBase]] = {}
         self._history_positions = HistoryPositions()
         self._head_cache: Dict[str, Dict[str, Any]] = {}
+        self._restore_tokens: WeakKeyDictionary[_RestoreToken, _RestoredManifest] = (
+            WeakKeyDictionary()
+        )
         self._restored_manifest: _RestoredManifest | None = None
         self._last_history: _CommittedHistory | None = None
         self._verified_archive: _VerifiedArchive | None = None
@@ -1377,6 +1384,24 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return history
         return None
 
+    def _take_restored_manifest(self, namespace, thread_id, restore_token):
+        # The last descriptor also supports detached callers. If another
+        # conversation restored in between, recover this read by identity.
+        restored = self._restored_manifest
+        self._restored_manifest = None
+        private = (
+            self._restore_tokens.pop(restore_token, None)
+            if type(restore_token) is _RestoreToken
+            else None
+        )
+        if (
+            restored is None
+            or restored.namespace != namespace
+            or restored.thread_id != thread_id
+        ):
+            restored = private
+        return restored, restored is not None and restored is private
+
     def _plan_history_reuse(
         self, namespace, thread_id, state, *, saved=None, restore_token=None
     ):
@@ -1390,8 +1415,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
         previous = self._history_for_thread(namespace, thread_id)
         count = previous.base.item_count if previous is not None else 0
-        restored = self._restored_manifest
-        self._restored_manifest = None
+        restored, private = self._take_restored_manifest(
+            namespace, thread_id, restore_token
+        )
         candidate = previous is not None and count <= len(items)
         # A private restore can prove the old bytes. Recheck the database
         # under BEGIN IMMEDIATE before extending that digest with the suffix.
@@ -1425,7 +1451,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         try:
             if previous is None and restored is not None:
                 plan = self._plan_restored_prefix(
-                    restored, namespace, thread_id, items, restore_token
+                    restored, namespace, thread_id, items, private=private
                 )
                 if plan is not None:
                     return plan
@@ -1450,9 +1476,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             )
         return None, hash_state, None
 
-    def _plan_restored_prefix(
-        self, restored, namespace, thread_id, items, restore_token
-    ):
+    def _plan_restored_prefix(self, restored, namespace, thread_id, items, *, private):
         """Reproduce the restored descriptor before the first write."""
         count = restored.manifest["count"]
         if (
@@ -1482,7 +1506,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
         # Only an unchanged private read may use the persisted proof. A
         # detached caller could have repaired a damaged payload in memory.
-        if restore_token is restored.token and restored.proof is not None:
+        if private and restored.proof is not None:
             manifest = restored.manifest
             for item in islice(items, count):
                 _hash_item(digest, item)
@@ -1804,9 +1828,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 self._conn.total_changes,
                 self._data_version(),
                 proof,
-                object(),
             )
-            return self._restored_manifest.token
+            token = _RestoreToken()
+            self._restore_tokens[token] = self._restored_manifest
+            return token
         return None
 
     def _validate_admission(

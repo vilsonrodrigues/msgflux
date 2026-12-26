@@ -1,6 +1,7 @@
 """Fresh runs may share a proven SQLite prefix without sharing mutable items."""
 
 from contextlib import closing
+import gc
 import hashlib
 import sqlite3
 from copy import deepcopy
@@ -330,6 +331,67 @@ async def test_restored_prefix_after_switch(store, monkeypatch, scope, change):
     assert writes.call_count == (1 if change == "none" else len(items))
     assert store.load_state("ns", "thread", "next")["messages"]["items"] == items
     assert store.load_state("ns", "thread", "first")["messages"]["items"] == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [{"thread": "other"}, {"namespace": "other"}])
+@pytest.mark.parametrize("change", ["none", "edit", "write", "expose", "schema"])
+async def test_overlapping_restore_uses_own_receipt(store, monkeypatch, scope, change):
+    with closing(SQLiteCheckpointStore(store.path)) as writer:
+        _commit(writer, _items())
+        _commit(writer, _items(140), **scope)
+    first, second = HistoryPrefix(), HistoryPrefix()
+    state = await store._aload_checkpoint("ns", "thread", prefix=first)
+    await store._aload_checkpoint(
+        scope.get("namespace", "ns"), scope.get("thread", "thread"), prefix=second
+    )
+    assert len(store._restore_tokens) == 2
+    items = state["messages"]["items"]
+    if change == "edit":
+        items[0]["role"] = "user"
+    elif change == "write":
+        with closing(sqlite3.connect(store.path)) as writer, writer:
+            writer.execute("UPDATE checkpoint_message_items SET updated_at=0")
+    elif change == "schema":
+        store._conn.execute("CREATE TABLE changed(value INTEGER)")
+    elif change == "expose":
+        first.expose()
+        assert len(store._restore_tokens) == 1
+    items.append(_item("new"))
+    writes = _count_writes(store, monkeypatch)
+    await _commit_restored(store, items, first)
+    assert writes.call_count == (1 if change == "none" else len(items))
+    assert len(store._restore_tokens) == 1
+    assert store.load_state("ns", "thread", "next")["messages"]["items"] == items
+    second.invalidate_item(0)
+    assert not store._restore_tokens
+
+
+@pytest.mark.asyncio
+async def test_abandoned_restore_releases_private_receipt(store):
+    with closing(SQLiteCheckpointStore(store.path)) as writer:
+        _commit(writer, _items())
+    owner = HistoryPrefix()
+    await store._aload_checkpoint("ns", "thread", prefix=owner)
+    assert len(store._restore_tokens) == 1
+    del owner
+    gc.collect()
+    assert not store._restore_tokens
+
+
+@pytest.mark.asyncio
+async def test_restore_identity_is_local_to_store(store, tmp_path, monkeypatch):
+    owner = HistoryPrefix()
+    with closing(SQLiteCheckpointStore(tmp_path / "other.db")) as other:
+        with closing(SQLiteCheckpointStore(other.path)) as writer:
+            _commit(writer, _items())
+        state = await other._aload_checkpoint("ns", "thread", prefix=owner)
+        assert owner.restore_token is not None
+    items = state["messages"]["items"]
+    writes = _count_writes(store, monkeypatch)
+    await _commit_restored(store, items, owner)
+    assert writes.call_count == len(items)
+    assert store.load_state("ns", "thread", "next")["messages"]["items"] == items
 
 
 async def _restore_after_restart(store, items):
