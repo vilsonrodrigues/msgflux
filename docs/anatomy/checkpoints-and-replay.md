@@ -313,7 +313,7 @@ the requested cursor and fetches each included payload by its indexed
 reference. One older manifest entry tells the reader whether to return a
 cursor. Its payload stays on disk until the next page is requested. This
 trades more indexed queries on long turns for bounded read-ahead when tool
-results are large. Full reads and prompt admission still check all payloads.
+results are large. Full reads still check all payloads.
 
 When scrolling a segmented history, each SQLite store remembers up to
 32 cursor positions for 60 seconds after their last use. Positions expire
@@ -329,7 +329,15 @@ walks from the head. Caller-owned transactions, connections exposed to
 writable blobs and identifiers longer than 128 characters bypass reuse.
 The cursor remains the ordinary item ID across requests and restarts.
 
-When admission only needs the run metadata, SQLite validates each distinct
+When admission only needs run metadata, a completed or interrupted run
+can reuse a verified segmented archive from the same SQLite store. This
+requires the same namespace, thread and manifest, unchanged SQLite change
+counters and schema, and the native writer and reader. Admission then
+skips the payload scan and retains no rows for handoff. The Agent reads
+and validates the payloads during cooperative restoration. A new connection,
+a caller-owned transaction or a stale receipt disables this shortcut.
+
+Without that receipt, metadata-only admission validates each distinct
 message payload once per page as rows arrive. It checks every reference
 without rebuilding the timeline. The optional handoff retains encoded rows
 within its remaining 512 KiB budget, restores manifest order and charges each
@@ -405,7 +413,9 @@ The SQLite writer keeps per-save CPU and I/O low:
   requires a full check. A failed check never advances the count.
 - On a private asynchronous restore, a current SQLite archive receipt for
   the same manifest also proves that occurrence IDs are unique. The reader
-  can skip rebuilding their set. Stream format validation counts actual
+  can skip rebuilding their set. The native decoder checks each payload
+  and creates a fresh dictionary per occurrence, so restoration can add
+  IDs directly and skip a second mapping check. Stream format validation counts actual
   turn starts alongside its boundary, so the next turn only counts starts
   in the remaining suffix. Stored turn indices are never used as counts.
   Exposing or editing the restored timeline discards that shortcut.

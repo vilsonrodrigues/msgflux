@@ -20,7 +20,7 @@ def _seed(store, thread="t", *, text="original", count=140):
         {"role": "user", "content": [{"type": "text", "text": text}], "item_id": str(i)}
         for i in range(count)
     ]
-    store.commit_state(
+    return store.commit_state(
         "service-test",
         thread,
         "previous",
@@ -376,3 +376,106 @@ def test_handoff_overflow_clears_previous_pages_and_still_checks_later_rows(
             AgentSession(_agent(), checkpoint_store=history), "t", transfer
         )
     assert transfer.stamp is None
+
+
+@pytest.fixture
+def verified(tmp_path):
+    store = SQLiteCheckpointStore(tmp_path / "verified.db")
+    try:
+        first = _seed(store)
+        store.append_state(
+            "service-test",
+            "t",
+            "previous",
+            [{"role": "assistant", "item_id": "last", "content": "done"}],
+            base=first.base,
+        )
+        assert store._verified_archive is not None
+        yield store
+    finally:
+        store.close()
+
+
+def test_verified_admission_defers_payloads_and_preserves_isolation(
+    verified, monkeypatch
+):
+    fetch = Mock(wraps=verified._item_rows)
+    monkeypatch.setattr(verified, "_item_rows", fetch)
+    transfer = _capture(verified)
+    fetch.assert_not_called()
+    assert not transfer.rows
+    items = _read(verified, transfer)["messages"]["items"]
+    assert fetch.called
+    assert len(items) == 141
+    assert items[-1]["item_id"] == "last"
+    items[0]["content"][0]["text"] = "edit"
+    assert items[1]["content"][0]["text"] == "original"
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_verified_admission_rejects_corruption(verified, external):
+    writer = SQLiteCheckpointStore(verified.path) if external else verified
+    try:
+        with writer._conn:
+            writer._conn.execute("UPDATE checkpoint_message_items SET item='[]'")
+        with pytest.raises(ValueError, match="missing or corrupted"):
+            _capture(verified)
+    finally:
+        if external:
+            writer.close()
+
+
+@pytest.mark.parametrize("change", ["ddl", "transaction", "custom", "receipts"])
+def test_verified_admission_falls_back(verified, monkeypatch, change):
+    fetch = Mock(wraps=verified._item_rows)
+    monkeypatch.setattr(verified, "_item_rows", fetch)
+    if change == "ddl":
+        verified._conn.execute("CREATE TABLE changed(value INTEGER)")
+    elif change == "transaction":
+        verified._conn.execute("BEGIN")
+    elif change == "custom":
+        monkeypatch.setattr(
+            verified, "_deserialize_item", Mock(wraps=verified._deserialize_item)
+        )
+    try:
+        state = verified._load_latest_for_validation(
+            "service-test",
+            "t",
+            needs_messages=lambda _: change == "receipts",
+            capture=HistoryHandoff(),
+        )
+        assert fetch.called
+        assert ("messages" in state) == (change == "receipts")
+    finally:
+        if change == "transaction":
+            verified._conn.rollback()
+
+
+def test_custom_decoder_keeps_ownership_of_payload(verified, monkeypatch):
+    shared = {"role": "user", "content": "original"}
+    monkeypatch.setattr(verified, "_decode_item_payload", lambda *args: shared)
+    items = verified.load_latest_run("service-test", "t")["messages"]["items"]
+    assert "item_id" not in shared
+    assert items[0]["item_id"] == "0" and items[1]["item_id"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_verified_prevalidation_rechecks_snapshot(verified, monkeypatch):
+    monkeypatch.setattr(HistoryHandoff, "could_fit", staticmethod(lambda count: False))
+    fetch = Mock(wraps=verified._item_rows)
+    monkeypatch.setattr(verified, "_item_rows", fetch)
+    proof = await verified._aload_checkpoint(
+        "service-test", "t", prevalidate=lambda _: False
+    )
+    assert proof is not None
+    fetch.assert_not_called()
+    with verified._conn:
+        verified._conn.execute("UPDATE checkpoint_message_items SET item='[]'")
+    with pytest.raises(ValueError, match="missing or corrupted"):
+        verified._load_latest_for_validation(
+            "service-test",
+            "t",
+            needs_messages=lambda _: False,
+            proof=proof,
+            capture=HistoryHandoff(),
+        )

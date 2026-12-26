@@ -216,7 +216,9 @@ def _checkpoint_command_receipts(state):
     return state.get("runtime", {}).get("extensions", {}).get("command_receipts", [])
 
 
-def _checkpoint_message_state(state: Mapping[str, Any]) -> dict[str, Any]:
+def _checkpoint_message_state(
+    state: Mapping[str, Any], *, decoded=False
+) -> dict[str, Any]:
     """Check the timeline shape before resume hooks or runtime restoration."""
     if not isinstance(state, Mapping):
         raise ValueError("Checkpoint state must be a mapping.")
@@ -226,7 +228,9 @@ def _checkpoint_message_state(state: Mapping[str, Any]) -> dict[str, Any]:
     items = messages.get("items", [])
     if not isinstance(items, list):
         raise ValueError("Checkpoint messages `items` must be a list.")
-    if any(type(item) is not dict and not isinstance(item, Mapping) for item in items):
+    if not decoded and any(
+        type(item) is not dict and not isinstance(item, Mapping) for item in items
+    ):
         raise ValueError("Checkpoint message items must be mappings.")
     normalized = dict(messages)
     normalized["items"] = items
@@ -2324,7 +2328,11 @@ class AgentConversationMixin:
         owned: bool,
         verified_ids: bool = False,
     ):
-        messages_state = self._messages_for_restore(latest, owned=owned)
+        messages_state = (
+            _checkpoint_message_state(latest, decoded=True)
+            if verified_ids
+            else self._messages_for_restore(latest, owned=owned)
+        )
         restored = ChatMessages()
         restored._hydrate_state(
             messages_state,

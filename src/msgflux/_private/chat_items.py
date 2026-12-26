@@ -81,9 +81,11 @@ def split_item_occurrence(
 def restore_item_occurrence(
     payload: Mapping[str, Any],
     occurrence: Mapping[str, Any],
+    *,
+    owned: bool = False,
 ) -> dict[str, Any]:
     """Rebuild one public timeline item from payload and occurrence state."""
-    item = dict(payload)
+    item = payload if owned and type(payload) is dict else dict(payload)
     item_id = occurrence.get("item_id")
     if isinstance(item_id, str) and item_id:
         item["item_id"] = item_id
