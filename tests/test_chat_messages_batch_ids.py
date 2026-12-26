@@ -443,15 +443,22 @@ def test_stream_copy_removes_legacy_fields_even_with_canonical_text(legacy):
 @pytest.mark.parametrize(
     "method", ["_extract_reasoning_content", "_normalize_detached_item"]
 )
-def test_stream_copy_honors_custom_reasoning_methods(monkeypatch, method):
+@pytest.mark.parametrize("verified", [False, True])
+def test_stream_copy_honors_custom_reasoning_methods(monkeypatch, method, verified):
+    from msgflux._private.history_copy import StreamFormat
+
     messages = _private_checkpoint([_reasoning()])
+    window = None
+    if verified:
+        messages._stream_baseline = messages._to_state()
+        window = (messages._prefix.saved, ("r", None), StreamFormat(1))
     if method == "_extract_reasoning_content":
         monkeypatch.setattr(ChatMessages, method, lambda self, item: "changed")
     else:
         monkeypatch.setattr(
             ChatMessages, method, lambda self, item: [dict(item, text="changed")]
         )
-    cloned = messages._copy_for_stream()
+    cloned = messages._copy_for_stream(stream_window=window)
     assert cloned._prefix.saved is None
     assert cloned[0]["text"] == "changed"
 
@@ -563,3 +570,46 @@ def test_tool_output_preserves_aliases_with_fallback_or_custom_normalizer(custom
     left, right = messages._to_state()["items"][-1]["output"]
     assert left is right
     assert left is not shared
+
+
+def test_shared_stream_format_stops_before_legacy_suffix():
+    from msgflux._private.history_copy import StreamFormat
+
+    messages = _private_checkpoint(
+        [
+            _message("first", item_id="a"),
+            {"type": "reasoning", "content": "legacy", "item_id": "b"},
+        ]
+    )
+    messages._stream_baseline = messages._to_state()
+    proof = StreamFormat(1)
+    cloned = messages._copy_for_stream(
+        stream_window=(messages._prefix.saved, ("b", None), proof)
+    )
+    assert proof.through == 1
+    assert cloned._prefix.saved is None
+    assert cloned._to_state() == messages.copy()._to_state()
+
+
+def test_shared_stream_only_inspects_unverified_suffix(monkeypatch):
+    from msgflux import chat_messages
+    from msgflux._private.history_copy import StreamFormat
+
+    messages = _private_checkpoint([_reasoning(), _message("next", item_id="s")])
+    messages._stream_baseline = messages._to_state()
+    proof = StreamFormat(1)
+    checked = []
+    original = chat_messages._PASSTHROUGH_ITEMS
+
+    class ObserveKinds:
+        def __contains__(self, kind):
+            checked.append(kind)
+            return kind in original
+
+    monkeypatch.setattr(chat_messages, "_PASSTHROUGH_ITEMS", ObserveKinds())
+    cloned = messages._copy_for_stream(
+        stream_window=(messages._prefix.saved, ("s", None), proof)
+    )
+    assert checked == ["message"]
+    assert proof.through == len(messages)
+    assert cloned._shared_count == len(messages)

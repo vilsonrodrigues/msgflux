@@ -35,6 +35,12 @@ class HistoryText(msgspec.Struct, frozen=True, weakref=True, eq=False):
         return table.get(self) if table is not None else None
 
 
+class StreamFormat(msgspec.Struct):
+    """Number of private occurrences already safe for native stream copying."""
+
+    through: int = 0
+
+
 class HistoryPrefix(msgspec.Struct):
     """One resumable digest while all occurrences remain privately owned."""
 

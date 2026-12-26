@@ -397,6 +397,12 @@ The SQLite writer keeps per-save CPU and I/O low:
   batch checks collisions within the batch. An ID on or outside either
   bound, or an edit during normalization, restores full collision checking.
   SQLite independently validates the append inside its transaction.
+- The first shared stream checks the format of every occurrence. The
+  in-memory SQLite receipt records how many passed native normalization
+  unchanged. An append or a new run reusing that exact prefix inherits a
+  copy of the count. Later streams inspect only the suffix. Reopening the
+  store, replacing the prefix or using a custom reasoning normalizer
+  requires a full check. A failed check never advances the count.
 - When an asynchronous SQLite append validates occurrence IDs, the stream
   finalizer can publish the same private history without building a second
   ID set. It requires the exact commit receipt, a matching fingerprint and

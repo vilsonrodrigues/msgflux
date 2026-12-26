@@ -29,7 +29,12 @@ from msgflux._private.checkpoint_write import (
     tracker_from_commit,
     tracker_snapshot,
 )
-from msgflux._private.history_copy import HistoryPrefix, IDWindow, copy_history_tree
+from msgflux._private.history_copy import (
+    HistoryPrefix,
+    IDWindow,
+    StreamFormat,
+    copy_history_tree,
+)
 from msgflux._private.model_metadata import (
     last_model_configuration,
     last_model_metadata,
@@ -286,12 +291,12 @@ class _StreamSnapshot(msgspec.Struct):
     items: list | None = None
     saved: tuple[int, Any] | None = None
     borrowed: bool = False
-    id_window: IDWindow | None = None
+    stream_window: tuple[IDWindow, StreamFormat] | None = None
 
     def record(self, store, tracker, saved):
         self.saved = saved if _matches_saved(tracker, saved) else None
-        self.id_window = (
-            store._committed_id_window(tracker.base, tracker.digest)
+        self.stream_window = (
+            store._committed_stream_window(tracker.base, tracker.digest)
             if self.saved is not None
             else None
         )
@@ -1322,9 +1327,9 @@ class AgentConversationMixin:
             )
         borrowed = _stream_snapshot is not None and _stream_snapshot.borrowed
         try:
-            if borrowed and _stream_snapshot.id_window is not None:
+            if borrowed and _stream_snapshot.stream_window is not None:
                 stream_messages = messages._copy_for_stream(
-                    id_window=(saved, _stream_snapshot.id_window)
+                    stream_window=(saved, *_stream_snapshot.stream_window)
                 )
             else:
                 stream_messages = (

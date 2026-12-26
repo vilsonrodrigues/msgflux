@@ -10,6 +10,7 @@ from msgflux._private.chat_items import legacy_item_id, new_item_id
 from msgflux._private.history_copy import (
     HistoryPrefix,
     IDWindow,
+    StreamFormat,
     _history_scalar,
     copy_history,
     copy_history_tree,
@@ -321,7 +322,9 @@ class ChatMessages:
             return items
 
     def _copy_for_stream(
-        self, *, id_window: tuple[tuple[int, Any], IDWindow] | None = None
+        self,
+        *,
+        stream_window: tuple[tuple[int, Any], IDWindow, StreamFormat] | None = None,
     ) -> ChatMessages:
         """Clone a proven timeline in bulk, preserving copy() normalization."""
         saved = self._prefix.saved
@@ -342,12 +345,11 @@ class ChatMessages:
                     and self._prefix.saved is saved
                     and self._prefix.tree_size == len(self) == saved[0]
                 ):
+                    window = proof = None
+                    if stream_window is not None and stream_window[0] is saved:
+                        _, window, proof = stream_window
                     shared_ids = self._validated_stream_ids(
-                        self._owned_items,
-                        sharing=True,
-                        window=id_window[1]
-                        if id_window is not None and id_window[0] is saved
-                        else None,
+                        self._owned_items, sharing=True, window=window, proof=proof
                     )
                 if shared_ids is not None:
                     items = self._owned_items.copy()
@@ -384,7 +386,12 @@ class ChatMessages:
         return copied
 
     def _validated_stream_ids(
-        self, items: list, *, sharing: bool = False, window: IDWindow | None = None
+        self,
+        items: list,
+        *,
+        sharing: bool = False,
+        window: IDWindow | None = None,
+        proof: StreamFormat | None = None,
     ) -> set[str] | IDWindow | None:
         # copy() repairs IDs and normalizes legacy representations. Only
         # transfer a fingerprint if neither operation would change a byte.
@@ -395,7 +402,13 @@ class ChatMessages:
             is ChatMessages._stream_extractor
         )
         seen = set() if window is None else None
-        for source, item in zip(self._owned_items, items):
+        # Only a matched private SQLite snapshot can skip normalization.
+        # A custom reasoning extractor must see even the oldest records.
+        if not native_reasoning or not sharing or window is None:
+            proof = None
+        start = proof.through if proof is not None else 0
+        for index in range(start, len(items)):
+            item = items[index]
             if type(item) is not dict:
                 return None
             if seen is not None:
@@ -404,11 +417,9 @@ class ChatMessages:
                     return None
                 seen.add(uid)
             kind = item.get("type")
-            if kind in _PASSTHROUGH_ITEMS:
-                continue
             # Native normalization keeps this text and role verbatim. No need
             # to compare the already detached provider state recursively.
-            if (
+            if kind in _PASSTHROUGH_ITEMS or (
                 kind == "reasoning"
                 and native_reasoning
                 and "role" in item
@@ -421,8 +432,12 @@ class ChatMessages:
             if sharing or kind not in ("reasoning", "model_configuration"):
                 return None
             normalized = self._normalize_detached_item(item)
-            if len(normalized) != 1 or not same_history_copy(source, normalized[0]):
+            if len(normalized) != 1 or not same_history_copy(
+                self._owned_items[index], normalized[0]
+            ):
                 return None
+        if proof is not None:
+            proof.through = len(items)
         return window if seen is None else seen
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ChatMessages:

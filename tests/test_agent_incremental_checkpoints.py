@@ -1204,11 +1204,17 @@ def test_stream_uses_sqlite_id_window_once(tmp_path, monkeypatch, case):
         snapshot = _StreamSnapshot()
         manual.save("streaming", _stream_snapshot=snapshot)
         saved = source._prefix.saved
-        assert snapshot.id_window == ("k", "zz")
+        assert snapshot.stream_window[0] == ("k", "zz")
         snapshot.take(source, saved)
         assert snapshot.borrowed
-        proof = ((saved[0], saved[1]) if case == "stale" else saved, snapshot.id_window)
-        settled = source._copy_for_stream(id_window=proof)
+        proof = (
+            (saved[0], saved[1]) if case == "stale" else saved,
+            *snapshot.stream_window,
+        )
+        settled = source._copy_for_stream(stream_window=proof)
+        assert snapshot.stream_window[1].through == (
+            0 if case == "stale" else len(source)
+        )
         if case == "stale":
             assert isinstance(settled._prefix.stream_ids, set)
         else:
