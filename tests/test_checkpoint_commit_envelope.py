@@ -167,10 +167,12 @@ def test_sqlite_commit_validates_prior_payloads_in_bounded_batches(tmp_path):
         payload_queries = [
             statement
             for statement in statements
-            if "SELECT item_ref, item FROM checkpoint_message_items" in statement
+            if "CROSS JOIN checkpoint_message_items" in statement
+            or "SELECT item_ref, item FROM checkpoint_message_items" in statement
         ]
         assert len(payload_queries) == 3
-        assert all(" IN (" in statement for statement in payload_queries)
+        expected = "json_each(" if store._has_json_each else " IN ("
+        assert all(expected in statement for statement in payload_queries)
         assert not [
             statement
             for statement in statements
@@ -544,5 +546,51 @@ def test_sqlite_prior_validation_streams_unique_payloads_in_manifest_order(
         )
         assert len(decoded) == len(set(decoded)) == 3
         assert ids == [item["item_id"] for item in items]
+    finally:
+        store.close()
+
+
+def test_sqlite_batch_preserves_exact_keys_and_thread_scope(tmp_path):
+    store = SQLiteCheckpointStore(str(tmp_path / "keys.db"))
+    try:
+        keys = ['a"b', "ç\\β", "a", "a\0b"]
+        store._conn.executemany(
+            "INSERT INTO checkpoint_message_items "
+            "(namespace, thread_id, item_ref, item, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 0, 0)",
+            [(NAMESPACE, THREAD, key, key) for key in keys]
+            + [(NAMESPACE, "other", "missing", "wrong")],
+        )
+        for batch in (keys[:1], keys[:3], keys):
+            assert dict(store._item_rows(NAMESPACE, THREAD, batch)) == {
+                key: key for key in batch
+            }
+        entries = [{"item_ref": key} for key in [*keys[:3], "missing"]]
+        with pytest.raises(ValueError, match=r"missing or corrupted.*'missing'"):
+            list(store._iter_message_items(NAMESPACE, THREAD, entries))
+    finally:
+        store.close()
+
+
+def test_sqlite_batch_falls_back_only_for_missing_json_each(tmp_path, monkeypatch):
+    store = SQLiteCheckpointStore(str(tmp_path / "fallback.db"))
+    try:
+        execute = store._conn.execute
+        attempts = []
+
+        def unavailable(sql, args=()):
+            if "json_each(" in sql:
+                attempts.append(sql)
+                if len(attempts) == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                raise sqlite3.OperationalError("no such table: json_each")
+            return execute(sql, args)
+
+        monkeypatch.setattr(store._conn, "execute", unavailable)
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            store._item_rows(NAMESPACE, THREAD, ["a", "b"])
+        for _ in range(2):
+            assert not list(store._item_rows(NAMESPACE, THREAD, ["a", "b"]))
+        assert len(attempts) == 2
     finally:
         store.close()

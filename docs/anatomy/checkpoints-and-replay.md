@@ -299,6 +299,12 @@ loop. It checks the state digest, schema version and local and external change
 counters inside the next snapshot. A mismatch discards the partial result
 and starts one uninterrupted read. A caller-owned transaction stays intact.
 
+For multiple distinct references, SQLite walks a bound JSON array with
+`json_each` and looks up each payload by its composite primary key. This
+avoids building another temporary index for an `IN` list. Single references,
+keys containing embedded NULs and connections without `json_each` keep the
+parameterized `IN` query. The manifest determines occurrence order.
+
 Both checkpoint stores verify each manifest segment's content hash before
 decoding it. For ordinary entries containing only `item_id` and `item_ref`,
 a typed msgspec JSON decoder checks the page shape, entry bounds and
