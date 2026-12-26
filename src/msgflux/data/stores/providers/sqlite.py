@@ -88,7 +88,6 @@ from msgflux.data.stores._manifest import (
     append_manifest,
     appended_orphan_head,
     build_manifest,
-    iter_manifest_entries,
     iter_manifest_pages,
     replacement_needs_segment_gc,
     resolve_manifest_layout,
@@ -1908,23 +1907,6 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 self._lock.release()
             await asyncio.sleep(0)
 
-    def _stored_manifest_entries(
-        self,
-        namespace: str,
-        thread_id: str,
-        normalized_messages: Mapping[str, Any],
-    ) -> Iterable[Any]:
-        """Choose the inline or segmented manifest layout for one snapshot."""
-        item_entries, manifest = resolve_manifest_layout(normalized_messages)
-        if item_entries is not None:
-            return item_entries
-        return iter_manifest_entries(
-            manifest,
-            lambda segment_ref: self._read_manifest_segment(
-                namespace, thread_id, segment_ref
-            ),
-        )
-
     def _read_manifest_segment(
         self,
         namespace: str,
@@ -2104,23 +2086,28 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 if not capture.remaining:
                     break
 
-    def _validated_occurrences(self, namespace, thread_id, entries):
-        """Verify each stored payload and yield occurrence IDs in manifest order.
-
-        A revision needs IDs, not reconstructed messages. Consume indexed rows
-        one at a time, keeping only their references until the batch is complete.
-        Legacy occurrences without IDs need the payload to derive an ID.
-        """
+    def _stored_manifest_entries(self, namespace, thread_id, messages):
+        """Validate one batch at a time, yielding segmented entries newest first."""
+        segmented = "manifest" in messages
+        if segmented:
+            entries = self._reverse_history_entries(namespace, thread_id, messages)
+        else:
+            # Legacy inline IDs depend on the original occurrence position.
+            entries, _ = resolve_manifest_layout(messages)
         for batch in self._item_batches(entries, _ITEM_BATCH_SIZE):
+            if segmented:
+                # Fetch in chronological order within the batch. This avoids
+                # keeping newer payload references live while decoding older rows.
+                batch.reverse()
             refs = self._batch_item_refs(namespace, thread_id, batch)
-            if any(
+            if not segmented and any(
                 type(item.get("item_id")) is not str or not item["item_id"]
                 for item in batch
             ):
                 yield from self._iter_message_items(namespace, thread_id, batch)
                 continue
             self._validate_item_batch(namespace, thread_id, batch, refs)
-            yield from batch
+            yield from reversed(batch) if segmented else batch
 
     def _load_commit_envelope(
         self,
@@ -2159,9 +2146,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             )
             if not isinstance(normalized_messages.get("state"), Mapping):
                 raise ValueError("Checkpoint manifest is missing its message state")
-            for index, item in enumerate(
-                self._validated_occurrences(namespace, thread_id, item_entries)
-            ):
+            for index, item in enumerate(item_entries):
                 if collect_item_ids is not None:
                     item_id = item.get("item_id")
                     if not isinstance(item_id, str) or not item_id:
@@ -2172,6 +2157,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                             item=item,
                         )
                     collect_item_ids.append(item_id)
+            if collect_item_ids is not None and "manifest" in normalized_messages:
+                # Segments require explicit IDs. Reverse the collected IDs once
+                # instead of fetching and decoding every page a second time.
+                collect_item_ids.reverse()
         if "_checkpoint" not in state:
             return {}
         return {"_checkpoint": state["_checkpoint"]}
