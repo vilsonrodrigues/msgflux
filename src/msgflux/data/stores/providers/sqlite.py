@@ -1365,6 +1365,18 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return history.hash_state.hexdigest()
         return None
 
+    def _history_for_thread(self, namespace, thread_id):
+        # A write to another conversation occupies the single history slot,
+        # but must not suppress verification of this thread's restored prefix.
+        history = self._last_history
+        if (
+            history is not None
+            and history.base.namespace == namespace
+            and history.base.thread_id == thread_id
+        ):
+            return history
+        return None
+
     def _plan_history_reuse(
         self, namespace, thread_id, state, *, saved=None, restore_token=None
     ):
@@ -1376,16 +1388,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         if type(items) is not list or len(items) <= MANIFEST_PAGE_SIZE:
             return None, None, None
 
-        previous = self._last_history
+        previous = self._history_for_thread(namespace, thread_id)
         count = previous.base.item_count if previous is not None else 0
         restored = self._restored_manifest
         self._restored_manifest = None
-        candidate = (
-            previous is not None
-            and previous.base.namespace == namespace
-            and previous.base.thread_id == thread_id
-            and count <= len(items)
-        )
+        candidate = previous is not None and count <= len(items)
         # A private restore can prove the old bytes. Recheck the database
         # under BEGIN IMMEDIATE before extending that digest with the suffix.
         trusted = (
@@ -1685,11 +1692,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
     def _verified_admission(self, namespace, thread_id, messages):
         """Reuse a completed writer's checks only inside this read snapshot."""
-        history = self._last_history
+        history = self._history_for_thread(namespace, thread_id)
         return (
             history is not None
-            and history.base.namespace == namespace
-            and history.base.thread_id == thread_id
             and "item_entries" not in messages
             and messages.get("manifest") == history.manifest
             and self._owns_snapshot_write()
@@ -1757,12 +1762,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             restored.reverse()
         # Only publish after the last page. A restarted read must never
         # inherit a digest from a discarded partial timeline.
-        history = self._last_history
+        history = self._history_for_thread(namespace, thread_id)
         if (
             prefix is not None
             and history is not None
-            and history.base.namespace == namespace
-            and history.base.thread_id == thread_id
             and history.base.item_count == len(restored)
             and history.manifest == normalized_messages.get("manifest")
             and self._history_is_current(history)

@@ -291,6 +291,47 @@ def test_reused_archive_cannot_publish_corrupt_suffix_or_advance_on_rollback(sto
     assert store.load_state("ns", "thread", "failed") is None
 
 
+async def _commit_restored(store, items, owner):
+    await store._acommit_snapshot(
+        "ns",
+        "thread",
+        "next",
+        {"status": "streaming", "messages": {"items": items}},
+        expected_revision=0,
+        event=None,
+        branch_id=None,
+        head_item_id=None,
+        extension_state=None,
+        restore_token=owner.restore_token,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [{"thread": "other"}, {"namespace": "other"}])
+@pytest.mark.parametrize("change", ["none", "edit", "external", "interleaved"])
+async def test_restored_prefix_after_switch(store, monkeypatch, scope, change):
+    original = _items()
+    _commit(store, original)
+    _commit(store, _items(140), **scope)
+    owner = HistoryPrefix()
+    state = await store._aload_checkpoint("ns", "thread", prefix=owner)
+    assert owner.restore_token is not None
+    items = state["messages"]["items"]
+    if change == "edit":
+        items[0]["tool_calls"][0]["arguments"]["value"] = "changed"
+    elif change == "external":
+        with closing(sqlite3.connect(store.path)) as writer, writer:
+            writer.execute("UPDATE checkpoint_message_items SET updated_at = 0")
+    elif change == "interleaved":
+        _commit(store, _items(141), "intervening", **scope)
+    items.append(_item("new"))
+    writes = _count_writes(store, monkeypatch)
+    await _commit_restored(store, items, owner)
+    assert writes.call_count == (1 if change == "none" else len(items))
+    assert store.load_state("ns", "thread", "next")["messages"]["items"] == items
+    assert store.load_state("ns", "thread", "first")["messages"]["items"] == original
+
+
 async def _restore_after_restart(store, items):
     with closing(SQLiteCheckpointStore(store.path)) as writer:
         _commit(writer, items)
@@ -461,18 +502,7 @@ async def test_private_manifest_proof_after_restart(store, monkeypatch, change):
     rebuild = Mock(wraps=provider._build_pages)
     monkeypatch.setattr(provider, "_build_pages", rebuild)
     writes = _count_writes(store, monkeypatch)
-    await store._acommit_snapshot(
-        "ns",
-        "thread",
-        "next",
-        {"status": "streaming", "messages": {"items": items}},
-        expected_revision=0,
-        event=None,
-        branch_id=None,
-        head_item_id=None,
-        extension_state=None,
-        restore_token=owner.restore_token,
-    )
+    await _commit_restored(store, items, owner)
     assert rebuild.call_count == int(
         change in {"legacy", "other_read", "malformed", "exposed"}
     )
