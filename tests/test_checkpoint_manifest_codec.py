@@ -742,3 +742,37 @@ def test_typed_segment_cannot_hide_duplicate_keys(raw):
     ref = _store_raw(store, raw)
     with pytest.raises(ValueError, match="duplicate"):
         list(iter_manifest_pages(_descriptor(ref, 1), store.read))
+
+
+def test_plain_segment_needs_no_json_reencoding(monkeypatch):
+    descriptor, store = _build(MANIFEST_PAGE_SIZE + 1)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("plain segments should not allocate an encoded copy")
+
+    monkeypatch.setattr(_manifest.msgspec.json, "encode", unexpected)
+    assert list(iter_manifest_entries(descriptor, store.read)) == _entries(
+        MANIFEST_PAGE_SIZE + 1
+    )
+
+
+@pytest.mark.parametrize("metadata", [{}, {"extra": {"time": "12:34"}}])
+def test_colons_in_identifiers_preserve_extensions(metadata):
+    entries = [_entry(1, item_id="thread:1", item_ref="ref:1", **metadata)]
+    store = PageStore()
+    descriptor = build_manifest(entries, store.write)
+    assert list(iter_manifest_entries(descriptor, store.read)) == entries
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"count":1,"entries":[{"item_id":"a","item_id":"b"}],"parent":null}',
+        b'{"count":1,"count":1,"entries":[{"item_id":"a","item_ref":"b"}]}',
+    ],
+)
+def test_duplicate_key_cannot_replace_a_required_field(raw):
+    store = PageStore()
+    ref = _store_raw(store, raw)
+    with pytest.raises(ValueError, match="duplicate"):
+        list(iter_manifest_pages(_descriptor(ref, 1), store.read))
