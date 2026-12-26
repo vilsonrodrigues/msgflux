@@ -66,6 +66,7 @@ from weakref import WeakKeyDictionary
 import msgspec
 
 from msgflux._private.chat_items import (
+    item_payload,
     legacy_item_id,
     restore_item_occurrence,
     split_item_occurrence,
@@ -1541,8 +1542,37 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     def _data_version(self) -> int:
         return self._conn.execute("PRAGMA data_version").fetchone()[0]
 
+    def _insert_missing_items(self, target, namespace, thread_id, items, entries, now):
+        """Skip conflict-only inserts after a private restore lost its proof."""
+        for batch in self._item_batches(enumerate(entries), MANIFEST_PAGE_SIZE):
+            pending = {}
+            for index, entry in batch:
+                pending.setdefault(entry["item_ref"], index)
+            placeholders = ",".join("?" * len(pending))
+            rows = target.execute(
+                "SELECT item_ref FROM checkpoint_message_items "  # noqa: S608 - bound keys
+                f"WHERE namespace=? AND thread_id=? AND item_ref IN ({placeholders})",
+                (namespace, thread_id, *pending),
+            )
+            for (ref,) in rows:
+                del pending[ref]
+            for ref, index in pending.items():
+                data = self._encode_item(item_payload(items[index]))
+                self._write_message_item(
+                    namespace, thread_id, ref, data, now, executor=target
+                )
+
     def _store_message_entries(
-        self, namespace, thread_id, items, start, now, target, *, verified_ids=False
+        self,
+        namespace,
+        thread_id,
+        items,
+        start,
+        now,
+        target,
+        *,
+        verified_ids=False,
+        check_existing=False,
     ):
         """Store the changed suffix after an already proven prefix."""
         item_entries = []
@@ -1573,7 +1603,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     now,
                     executor=target,
                 )
-            else:
+            elif not check_existing:
                 target.execute(
                     _UPSERT_MESSAGE_ITEM,
                     (
@@ -1585,6 +1615,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                         now,
                     ),
                 )
+
+        if check_existing and not start:
+            self._insert_missing_items(
+                target, namespace, thread_id, items, item_entries, now
+            )
 
         # A verified window excludes collisions with the prefix. The suffix
         # itself always goes through the duplicate check above.
@@ -1607,6 +1642,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         *,
         prefix: Mapping[str, Any] | None = None,
         verified_ids: bool = False,
+        check_existing: bool = False,
     ) -> Dict[str, Any]:
         normalized = dict(state)
         messages = normalized.pop("messages", None)
@@ -1627,6 +1663,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             now,
             target,
             **({"verified_ids": True} if verified_ids else {}),
+            **({"check_existing": True} if check_existing else {}),
         )
         message_state = dict(messages)
         message_state.pop("items", None)
@@ -2622,6 +2659,15 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 if row is None
                 else (None, None, None)
             )
+            # A stale restore must rebuild the manifest and check every ID.
+            # Existing payloads would only hit ON CONFLICT DO NOTHING.
+            check_existing = (
+                prefix is None
+                and hash_state is not None
+                and type(restore_token) is _RestoreToken
+                and self._owns_snapshot_write()
+                and self._can_track_archive()
+            )
             normalized = self._normalize_state(
                 namespace,
                 thread_id,
@@ -2630,6 +2676,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 executor=cur,
                 **({"prefix": prefix} if prefix is not None else {}),
                 **({"verified_ids": True} if window is not None else {}),
+                **({"check_existing": True} if check_existing else {}),
             )
             _record_manifest_proof(normalized, hash_state)
             gc_segments = row is not None and replacement_needs_segment_gc(

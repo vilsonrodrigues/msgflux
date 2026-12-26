@@ -456,6 +456,11 @@ The SQLite writer keeps per-save CPU and I/O low:
   time and temporarily collects occurrence IDs to detect duplicates. The
   store retains neither the messages nor the ID set for this optimization.
   An edited prefix or a changed database falls back to a full snapshot.
+  When a private restore falls back, the native writer still computes every
+  payload reference and checks all occurrence IDs. Within the transaction,
+  it looks up existing keys in batches of up to 128 and encodes only the
+  missing payloads. This preserves the existing conflict policy. Stores
+  with triggers keep the ordinary insert path.
 - On subsequent runs, a matching private fingerprint lets the writer check
   item shapes only in the suffix. It also skips comparing suffix IDs with
   every old ID when they fall inside a verified empty interval. IDs are still
