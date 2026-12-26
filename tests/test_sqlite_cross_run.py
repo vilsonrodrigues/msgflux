@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from msgflux._private import checkpoint_write
+from msgflux._private.chat_items import item_payload
 from msgflux._private.history_copy import HistoryPrefix
 from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.data.stores._json import fingerprint_items
@@ -392,6 +393,42 @@ async def test_restore_identity_is_local_to_store(store, tmp_path, monkeypatch):
     await _commit_restored(store, items, owner)
     assert writes.call_count == len(items)
     assert store.load_state("ns", "thread", "next")["messages"]["items"] == items
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["deleted", "edited", "trigger"])
+async def test_stale_restore_encodes_only_missing_payloads(store, monkeypatch, change):
+    original = _items(2 * MANIFEST_PAGE_SIZE + 1)
+    with closing(SQLiteCheckpointStore(store.path)) as writer:
+        _commit(writer, original)
+        _commit(writer, original, thread="other")
+    owner = HistoryPrefix()
+    state = await store._aload_checkpoint("ns", "thread", prefix=owner)
+    items = state["messages"]["items"]
+    if change == "deleted":
+        with store._conn:
+            store._conn.execute(
+                "DELETE FROM checkpoint_message_items WHERE thread_id=? AND item_ref=?",
+                ("thread", store._item_ref(item_payload(items[0]))),
+            )
+    elif change == "edited":
+        items[0]["role"] = "user"
+    else:
+        store._conn.execute(
+            "CREATE TRIGGER reject_insert BEFORE INSERT ON checkpoint_message_items "
+            "BEGIN SELECT RAISE(ABORT, 'insert attempted'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="insert attempted"):
+            await _commit_restored(store, items, owner)
+        assert store.load_state("ns", "thread", "next") is None
+        return
+    items.extend([_item("new"), {**_item("new"), "item_id": "duplicate-payload"}])
+    encode = Mock(wraps=store._encode_item)
+    monkeypatch.setattr(store, "_encode_item", encode)
+    await _commit_restored(store, items, owner)
+    assert encode.call_count == 2
+    assert store.load_state("ns", "thread", "next")["messages"]["items"] == items
+    assert store.load_state("ns", "other", "first")["messages"]["items"] == original
 
 
 async def _restore_after_restart(store, items):
