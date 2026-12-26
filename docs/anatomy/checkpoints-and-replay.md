@@ -268,6 +268,12 @@ publishing an append. Corrupted payloads or duplicate ids fail without
 advancing the revision. A tail read remains a bounded observation and does
 not prove the integrity of older items outside that window.
 
+For a revision requiring full validation, SQLite walks the manifest once
+from head to parent. It checks payloads in chronological order within each
+bounded batch. When an append needs occurrence IDs, the reader reverses
+the collected IDs after validating the chain. Inline histories retain their
+original order so legacy IDs still use the same positions.
+
 These checks cost work proportional to the existing history. Incremental
 writes reduce rewritten data; they do not promise constant-time saves.
 

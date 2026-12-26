@@ -594,3 +594,50 @@ def test_sqlite_batch_falls_back_only_for_missing_json_each(tmp_path, monkeypatc
         assert len(attempts) == 2
     finally:
         store.close()
+
+
+def test_sqlite_revision_reads_each_segment_once_and_keeps_id_order(
+    tmp_path, monkeypatch
+):
+    store = SQLiteCheckpointStore(str(tmp_path / "segments.db"))
+    try:
+        state = _state(count=1200)
+        items = state["messages"]["items"]
+        items[-1]["content"] = items[0]["content"]
+        _first_commit(store, state=state)
+        stored = _stored_state(store)
+        read = store._read_manifest_segment
+        seen = []
+
+        def record(namespace, thread_id, ref):
+            seen.append(ref)
+            return read(namespace, thread_id, ref)
+
+        monkeypatch.setattr(store, "_read_manifest_segment", record)
+        ids = []
+        store._commit_envelope_from_state(
+            NAMESPACE, THREAD, stored, collect_item_ids=ids
+        )
+        assert ids == [item["item_id"] for item in items]
+        assert (
+            len(seen)
+            == len(set(seen))
+            == store._conn.execute(
+                "SELECT count(*) FROM checkpoint_manifest_segments"
+            ).fetchone()[0]
+        )
+
+        # Fail after earlier batches have already validated their payloads.
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_manifest_segments SET data=? WHERE segment_ref=?",
+                (b"{}", seen[-1]),
+            )
+        with pytest.raises(ValueError, match="digest mismatch"):
+            store.commit_state(
+                NAMESPACE, THREAD, RUN, {"status": "paused"}, expected_revision=1
+            )
+        assert _stored_state(store) == stored
+        assert _commit_count(store) == 1
+    finally:
+        store.close()
