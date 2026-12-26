@@ -441,9 +441,12 @@ The SQLite writer keeps per-save CPU and I/O low:
 - After a private asynchronous restore, SQLite can retain one segmented
   manifest descriptor and database change counters. This applies both to
   a newly opened store and to a switch from another thread or namespace.
-  Overlapping restores share one slot, so a later read can replace the
-  descriptor before the earlier conversation writes. The first fresh run
-  checks those counters under `BEGIN IMMEDIATE`.
+  Private restores that overlap across conversations keep separate receipts
+  until the first write attempt, exposure or release of the private owner.
+  Each receipt holds a descriptor and change counters, without message bodies.
+  Detached callers can use only the latest descriptor. The first fresh run
+  checks the counters under `BEGIN IMMEDIATE`. A write by another conversation
+  still invalidates earlier receipts.
   For segmented histories with an available fingerprint, SQLite stores a
   checksum binding the descriptor to that fingerprint in the same transaction.
   The writer fingerprints the incoming prefix and verifies the checksum only
