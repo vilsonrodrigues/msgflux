@@ -42,7 +42,7 @@ import hashlib
 import sqlite3
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from concurrent.futures import Future
 from contextlib import contextmanager
 from functools import partial, wraps
@@ -53,7 +53,6 @@ from threading import Lock, RLock, Thread, current_thread
 from typing import (
     Any,
     Callable,
-    Container,
     Dict,
     Iterable,
     Iterator,
@@ -1959,7 +1958,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         for batch in self._item_batches(item_entries, batch_size):
             refs = self._batch_item_refs(namespace, thread_id, batch)
             item_text = self._fetch_item_texts(namespace, thread_id, refs)
-            self._ensure_batch_refs_present(namespace, thread_id, batch, item_text)
+            self._ensure_batch_refs_present(namespace, thread_id, refs, item_text)
             for entry in batch:
                 item_ref = entry["item_ref"]
                 payload = self._decode_item_payload(
@@ -1988,14 +1987,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         thread_id: str,
         batch: List[Any],
     ) -> List[str]:
-        refs: List[str] = []
-        seen: set[str] = set()
-        for entry in batch:
-            item_ref = self._entry_ref(namespace, thread_id, entry)
-            if item_ref not in seen:
-                seen.add(item_ref)
-                refs.append(item_ref)
-        return refs
+        # Deduplicate in first occurrence order before materializing the list.
+        entry_ref = self._entry_ref
+        return list({entry_ref(namespace, thread_id, entry): None for entry in batch})
 
     def _fetch_item_texts(
         self,
@@ -2006,7 +2000,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         return dict(self._item_rows(namespace, thread_id, refs))
 
     def _item_rows(self, namespace: str, thread_id: str, refs: List[str]):
-        placeholders = ",".join("?" for _ in refs)
+        placeholders = ",".join("?" * len(refs))
         return self._conn.execute(
             "SELECT item_ref, item FROM checkpoint_message_items "  # noqa: S608 - only `?` placeholders
             f"WHERE namespace=? AND thread_id=? AND item_ref IN ({placeholders})",
@@ -2017,11 +2011,13 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     def _ensure_batch_refs_present(
         namespace: str,
         thread_id: str,
-        batch: List[Any],
-        item_text: Container[str],
+        refs: List[str],
+        item_text: Collection[str],
     ) -> None:
-        for entry in batch:
-            item_ref = entry["item_ref"]
+        # The scoped IN query returns only requested keys, once per primary key.
+        if len(item_text) == len(refs):
+            return
+        for item_ref in refs:
             if item_ref not in item_text:
                 raise ValueError(
                     "Checkpoint message item is missing or corrupted: "
@@ -2081,7 +2077,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     remaining = 0
                 else:
                     pending[ref] = text
-        self._ensure_batch_refs_present(namespace, thread_id, batch, found)
+        self._ensure_batch_refs_present(namespace, thread_id, refs, found)
         if capture is not None and pending:
             for entry in batch:
                 capture.add(pending[entry["item_ref"]], entry.get("item_id"))

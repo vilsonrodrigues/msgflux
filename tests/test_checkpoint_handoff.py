@@ -479,3 +479,19 @@ async def test_verified_prevalidation_rechecks_snapshot(verified, monkeypatch):
             proof=proof,
             capture=HistoryHandoff(),
         )
+
+
+def test_missing_reference_in_repeated_batch_reports_first_missing_key(verified):
+    entries = list(
+        verified._conn.execute(
+            "SELECT item_ref FROM checkpoint_message_items ORDER BY item_ref"
+        )
+    )
+    assert len(entries) == 2
+    first, second = (row[0] for row in entries)
+    batch = [{"item_ref": ref} for ref in (second, second, first)]
+    with verified._conn:
+        verified._conn.execute("DELETE FROM checkpoint_message_items")
+    with pytest.raises(ValueError, match="missing or corrupted") as error:
+        list(verified._iter_message_items("service-test", "t", batch))
+    assert str(error.value).endswith(repr(second))
