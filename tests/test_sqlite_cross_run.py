@@ -487,7 +487,7 @@ def test_stream_format_follows_only_the_reused_sqlite_prefix(store):
     ]
     first = _commit(store, items)
     original = store._last_history.stream_format
-    original.through = len(items)
+    original.counts = (len(items), 0)
     suffix = {
         "type": "reasoning",
         "role": "assistant",
@@ -501,7 +501,7 @@ def test_stream_format_follows_only_the_reused_sqlite_prefix(store):
     items.append(suffix)
     _commit(store, items, "next")
     inherited = store._last_history.stream_format
-    appended.through = len(items)
+    appended.counts = (len(items), 0)
     assert inherited.through == len(items) - 1
     items[0] = {"role": "assistant", "content": "legacy", "item_id": "0"}
     _commit(store, items, "changed")

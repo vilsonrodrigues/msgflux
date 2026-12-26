@@ -403,6 +403,12 @@ The SQLite writer keeps per-save CPU and I/O low:
   copy of the count. Later streams inspect only the suffix. Reopening the
   store, replacing the prefix or using a custom reasoning normalizer
   requires a full check. A failed check never advances the count.
+- On a private asynchronous restore, a current SQLite archive receipt for
+  the same manifest also proves that occurrence IDs are unique. The reader
+  can skip rebuilding their set. Stream format validation counts actual
+  turn starts alongside its boundary, so the next turn only counts starts
+  in the remaining suffix. Stored turn indices are never used as counts.
+  Exposing or editing the restored timeline discards that shortcut.
 - When an asynchronous SQLite append validates occurrence IDs, the stream
   finalizer can publish the same private history without building a second
   ID set. It requires the exact commit receipt, a matching fingerprint and

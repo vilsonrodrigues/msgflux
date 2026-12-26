@@ -36,9 +36,13 @@ class HistoryText(msgspec.Struct, frozen=True, weakref=True, eq=False):
 
 
 class StreamFormat(msgspec.Struct):
-    """Number of private occurrences already safe for native stream copying."""
+    """Publish the format boundary and number of turn starts together."""
 
-    through: int = 0
+    counts: tuple[int, int] = (0, 0)
+
+    @property
+    def through(self) -> int:
+        return self.counts[0]
 
 
 class HistoryPrefix(msgspec.Struct):
@@ -48,6 +52,7 @@ class HistoryPrefix(msgspec.Struct):
     saved: tuple[int, Any] | None = None
     # Identity of a single private SQLite read, never a reference to its items.
     restore_token: object | None = None
+    restored_counts: tuple[int, int] | None = None
     text: WeakKeyDictionary | None = None
     simple_through: int | None = 0
     reasoning_through: int | None = 0
@@ -68,6 +73,7 @@ class HistoryPrefix(msgspec.Struct):
         self.edits += 1
         self.stream_verified = None
         self.restore_token = None
+        self.restored_counts = None
         self.stream_ids = None
         if self.tree_size is not None and index < self.tree_size:
             self.tree_size = None
@@ -81,6 +87,7 @@ class HistoryPrefix(msgspec.Struct):
         self.exclusive = False
         self.stream_verified = None
         self.restore_token = None
+        self.restored_counts = None
         self.stream_ids = None
         self.saved = None
         self.stream_count = 0
