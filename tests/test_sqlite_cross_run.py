@@ -479,3 +479,30 @@ async def test_private_manifest_proof_after_restart(store, monkeypatch, change):
     assert writes.call_count == (len(items) if change in {"edited", "payload"} else 1)
     assert store.load_state("ns", "thread", "next")["messages"]["items"] == items
     assert store._last_history.hash_state.hexdigest() == fingerprint_items(items, 0)[1]
+
+
+def test_stream_format_follows_only_the_reused_sqlite_prefix(store):
+    items = [
+        {"type": "message", "item_id": str(i)} for i in range(MANIFEST_PAGE_SIZE + 1)
+    ]
+    first = _commit(store, items)
+    original = store._last_history.stream_format
+    original.through = len(items)
+    suffix = {
+        "type": "reasoning",
+        "role": "assistant",
+        "text": "thinking",
+        "item_id": "r",
+    }
+    store.append_state("ns", "thread", "first", [suffix], base=first.base)
+    appended = store._last_history.stream_format
+    assert appended is not original
+    assert appended.through == len(items)
+    items.append(suffix)
+    _commit(store, items, "next")
+    inherited = store._last_history.stream_format
+    appended.through = len(items)
+    assert inherited.through == len(items) - 1
+    items[0] = {"role": "assistant", "content": "legacy", "item_id": "0"}
+    _commit(store, items, "changed")
+    assert store._last_history.stream_format.through == 0

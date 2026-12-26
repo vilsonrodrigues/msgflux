@@ -71,7 +71,7 @@ from msgflux._private.chat_items import (
     split_item_occurrence,
 )
 from msgflux._private.checkpoint_handoff import HistoryHandoff, current_handoff
-from msgflux._private.history_copy import copy_history
+from msgflux._private.history_copy import StreamFormat, copy_history
 from msgflux._private.sqlite import prepare_sqlite_file
 from msgflux.data.stores._history_seek import HistoryPositions
 from msgflux.data.stores._item_codec import decode_item_blob, encode_msgpack_item
@@ -221,6 +221,7 @@ class _CommittedHistory(msgspec.Struct, frozen=True):
     hash_state: Any
     changes: int
     data_version: int
+    stream_format: StreamFormat
 
 
 # Limit retention even if a caller uses arbitrary text as an occurrence ID.
@@ -865,19 +866,22 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             is None
         )
 
-    def _committed_id_window(self, base, digest):
-        """Return bounds for the acknowledged in-memory history only.
+    def _committed_stream_window(self, base, digest):
+        """Return ID bounds and a format cursor for the acknowledged history.
 
         Later database writes cannot change this snapshot. A future SQLite
         append still checks the archive counters inside its transaction.
         """
         archive = self._verified_archive
+        history = self._last_history
         if (
             archive is not None
             and archive.base is base
-            and self._committed_history_digest(base) == digest
+            and history is not None
+            and history.base is base
+            and history.hash_state.hexdigest() == digest
         ):
-            return archive.lower, archive.upper
+            return (archive.lower, archive.upper), history.stream_format
         return None
 
     def _verified_window(self, base, incoming_ids):
@@ -1152,12 +1156,20 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         archive = self._capture_archive(new_base, window)
         history = None
         if archive is not None and hash_state is not None:
+            previous = self._last_history
             history = _CommittedHistory(
                 new_base,
                 normalized["_messages"]["manifest"],
                 hash_state,
                 archive.changes,
                 archive.data_version,
+                # A resumable hash requires the exact previous history.
+                # Copy the count so a late reader cannot certify a sibling.
+                StreamFormat(
+                    previous.stream_format.through
+                    if previous is not None and previous.base == old_base
+                    else 0
+                ),
             )
         return _PublishedAppend(
             CheckpointTail(new_base, old_base.item_count, committed),
@@ -2564,6 +2576,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             )
             # Sample both counters while BEGIN IMMEDIATE still excludes other
             # writers. A failed commit must never publish its manifest.
+            previous = self._last_history
             history = (
                 _CommittedHistory(
                     commit_base,
@@ -2571,6 +2584,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     hash_state,
                     self._conn.total_changes,
                     self._data_version(),
+                    StreamFormat(
+                        previous.stream_format.through
+                        if previous is not None and previous.manifest is prefix
+                        else 0
+                    ),
                 )
                 if hash_state is not None and commit_base is not None
                 else None
