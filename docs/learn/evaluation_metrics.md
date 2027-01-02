@@ -31,12 +31,11 @@ prediction against each reference; the second call prints `False` for the wrong
 city. Use `frac` to switch from exact match to a token-F1 threshold:
 
 ```python
-from types import SimpleNamespace
-
+from msgflux import dotdict
 from msgflux.evaluate.metrics import answer_exact_match
 
-example = SimpleNamespace(answer="Eiffel Tower")
-prediction = SimpleNamespace(answer="The Eiffel Tower is in Paris")
+example = dotdict(answer="Eiffel Tower")
+prediction = dotdict(answer="The Eiffel Tower is in Paris")
 
 print(answer_exact_match(example, prediction))            # False (EM)
 print(answer_exact_match(example, prediction, frac=0.5))  # True (F1 >= 0.5)

@@ -1,8 +1,6 @@
-from types import SimpleNamespace
-
 import pytest
 
-from msgflux import Example
+from msgflux import Example, dotdict
 from msgflux.core.dotdict import dotdict
 from msgflux.evaluate.metrics import CompleteAndGrounded, MetricResult, SemanticF1
 from msgflux.models.base import BaseModel
@@ -59,8 +57,8 @@ def test_semantic_f1_returns_metric_result_and_component_feedback():
 def test_semantic_f1_accepts_dspy_like_objects():
     model = StructuredMockModel([{"precision": 1.0, "recall": 1.0}])
     metric = SemanticF1(model=model)
-    example = SimpleNamespace(question="What is 1+1?", response="2")
-    pred = SimpleNamespace(response="2")
+    example = dotdict(question="What is 1+1?", response="2")
+    pred = dotdict(response="2")
 
     result = metric(example, pred)
 
@@ -113,8 +111,8 @@ def test_complete_and_grounded_combines_completeness_and_groundedness():
         ]
     )
     metric = CompleteAndGrounded(model=model)
-    example = SimpleNamespace(question="What is 1+1?", response="2")
-    pred = SimpleNamespace(response="2", context="The sum is 2.")
+    example = dotdict(question="What is 1+1?", response="2")
+    pred = dotdict(response="2", context="The sum is 2.")
 
     result = metric(example, pred)
 
@@ -151,6 +149,6 @@ def test_semantic_metrics_extract_context_error_when_missing():
 
     with pytest.raises(ValueError, match="no context"):
         metric(
-            SimpleNamespace(question="q", response="a"),
-            SimpleNamespace(response="a"),
+            dotdict(question="q", response="a"),
+            dotdict(response="a"),
         )

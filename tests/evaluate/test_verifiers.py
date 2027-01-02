@@ -2,7 +2,6 @@ import asyncio
 import math
 import threading
 import time
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -1143,7 +1142,7 @@ class TestLLMAsVerifierMetric:
         model = MockChatModel([self._passing_response(), self._failing_response()])
         verifier = LLMAsVerifier(model=model, criteria=[CRITERION])
         metric = verifier.as_metric(threshold=0.7)
-        example = SimpleNamespace(question="What is 2 + 2?", answer="4")
+        example = dotdict(question="What is 2 + 2?", answer="4")
 
         score, _ = metric(example, {"answer": "4"})
         assert isinstance(score, float)

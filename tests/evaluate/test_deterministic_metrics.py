@@ -1,8 +1,6 @@
-from types import SimpleNamespace
-
 import pytest
 
-from msgflux import Example
+from msgflux import Example, dotdict
 from msgflux.evaluate.metrics import (
     EM,
     F1,
@@ -70,8 +68,8 @@ def test_answer_exact_match_accepts_answer_lists_and_mappings():
 
 
 def test_answer_exact_match_accepts_dspy_like_objects_and_model_response():
-    example = SimpleNamespace(answer="2")
-    pred = SimpleNamespace(answer="2")
+    example = dotdict(answer="2")
+    pred = dotdict(answer="2")
 
     assert answer_exact_match(example, pred) is True
 
@@ -81,8 +79,8 @@ def test_answer_exact_match_accepts_dspy_like_objects_and_model_response():
 
 
 def test_answer_exact_match_supports_trace_and_f1_threshold():
-    example = SimpleNamespace(answer="Eiffel Tower")
-    pred = SimpleNamespace(answer="Eiffel Tower is in Paris")
+    example = dotdict(answer="Eiffel Tower")
+    pred = dotdict(answer="Eiffel Tower is in Paris")
 
     assert answer_exact_match(example, pred, trace=object()) is False
     assert answer_exact_match(example, pred, trace=None, frac=0.5) is True
@@ -94,8 +92,8 @@ def test_answer_exact_match_validates_answer_type():
 
 
 def test_answer_passage_match_accepts_dspy_like_objects():
-    example = SimpleNamespace(answer="Eiffel Tower")
-    pred = SimpleNamespace(context=["The Eiffel Tower is in Paris.", "Other"])
+    example = dotdict(answer="Eiffel Tower")
+    pred = dotdict(context=["The Eiffel Tower is in Paris.", "Other"])
 
     assert answer_passage_match(example, pred) is True
 
