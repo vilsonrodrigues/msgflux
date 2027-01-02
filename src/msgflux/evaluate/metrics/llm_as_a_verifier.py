@@ -18,7 +18,7 @@ from msgflux.models.types import ChatCompletionModel
 ModelLike = Union[str, ChatCompletionModel, ModelGateway]
 
 _TAG_PATTERN = re.compile(r"</?[^>]+>")
-_TOKEN_STRIP_CHARS = " \t\r\n.,:;!?()[]{}\"'`"  # noqa: S105
+_TOKEN_STRIP_CHARS = " \t\r\n.,:;!?()[]{}\"'`<>"  # noqa: S105
 
 
 class VerificationCriterion(msgspec.Struct, frozen=True):
@@ -95,6 +95,9 @@ class ScoreScale(msgspec.Struct, frozen=True):
         for part in re.split(r"[^A-Z0-9_]+", cleaned.upper()):
             if not part:
                 continue
+            normalized = self.normalize_token(part)
+            if normalized is not None:
+                return normalized
             normalized = self._extract_attached_token(part)
             if normalized is not None:
                 return normalized
@@ -1202,14 +1205,16 @@ class LLMAsVerifier:
     ) -> tuple[Optional[str], Optional[str]]:
         tag_name = tag.strip("<>")
         pattern = rf"<{re.escape(tag_name)}>\s*(.+?)\s*</{re.escape(tag_name)}>"
-        match = re.search(pattern, response_text, re.IGNORECASE | re.DOTALL)
+        matches = list(re.finditer(pattern, response_text, re.IGNORECASE | re.DOTALL))
+        match = matches[-1] if matches else None
         if not match:
             # Real provider outputs can occasionally mangle the opening tag while
             # still preserving the score token and the closing tag.
             malformed_pattern = rf"<\s*(.+?)\s*</{re.escape(tag_name)}>"
-            match = re.search(
-                malformed_pattern, response_text, re.IGNORECASE | re.DOTALL
+            malformed_matches = list(
+                re.finditer(malformed_pattern, response_text, re.IGNORECASE | re.DOTALL)
             )
+            match = malformed_matches[-1] if malformed_matches else None
         raw_token = match.group(1).strip() if match else None
         normalized = self.score_scale.extract_token(raw_token or "")
         return raw_token, normalized
@@ -1232,21 +1237,29 @@ class LLMAsVerifier:
     def _find_score_entry(
         self, entries: Sequence[Mapping[str, Any]], tag: str
     ) -> Optional[Mapping[str, Any]]:
-        text_so_far = ""
-        tag_found = False
+        tokens = [str(entry.get("token", "")) for entry in entries]
+        full_text = "".join(tokens)
 
-        for entry in entries:
-            token = str(entry.get("token", ""))
-            next_text = text_so_far + token
-
-            if not tag_found and tag not in next_text:
-                text_so_far = next_text
+        # The verdict is the score block at the end of the reply, so search for
+        # the last tag rather than a tag quoted earlier in the analysis. The
+        # tag without its trailing `>` also covers tokenizers that fuse `>`
+        # with the score token (for example `>A`).
+        for candidate_tag in (tag, tag[:-1]):
+            if not candidate_tag:
                 continue
-
-            tag_found = True
-            if self._collect_token_probabilities(entry):
-                return entry
-            text_so_far = next_text
+            position = full_text.rfind(candidate_tag)
+            if position < 0:
+                continue
+            end = position + len(candidate_tag)
+            offset = 0
+            for index, token in enumerate(tokens):
+                token_end = offset + len(token)
+                if token_end > end:
+                    for entry in entries[index:]:
+                        if self._collect_token_probabilities(entry):
+                            return entry
+                    break
+                offset = token_end
 
         return None
 

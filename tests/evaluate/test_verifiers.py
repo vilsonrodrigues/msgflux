@@ -1,4 +1,5 @@
 import asyncio
+import math
 import threading
 import time
 from unittest.mock import patch
@@ -6,7 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from msgflux.core.dotdict import dotdict
-from msgflux.generation.verifiers import (
+from msgflux.evaluate.metrics import (
     ANSWER_RERANKING_CRITERIA,
     GROUNDED_ANSWER_VERIFICATION_CRITERIA,
     LLMAsVerifier,
@@ -181,6 +182,14 @@ def _make_malformed_score_response():
     return response
 
 
+def _make_content_response(text, content):
+    response = ModelResponse()
+    response.add(text)
+    response.set_metadata(dotdict({"logprobs": {"content": content}}))
+    response.set_response_type("text_generation")
+    return response
+
+
 class MockChatModel(BaseModel, ChatCompletionModel):
     def __init__(self, responses, model_id="mock-model", provider="mock"):
         self.model_id = model_id
@@ -317,6 +326,170 @@ class TestLLMAsVerifier:
         assert "<score>A</score>" in prompt
         assert "Do not output the scale name" in prompt
         assert "Use a single token from A to T." in prompt
+
+    @pytest.mark.parametrize(
+        ("raw_token", "expected"),
+        [
+            ("A", "A"),
+            ("a", "A"),
+            (">A", "A"),
+            ("A>", "A"),
+            ("20T", "T"),
+            ("<score>B</score>", "B"),
+        ],
+    )
+    def test_score_scale_extracts_attached_and_tagged_tokens(self, raw_token, expected):
+        assert ScoreScale.letter().extract_token(raw_token) == expected
+
+    def test_single_candidate_matches_reference_expectation_formula(self):
+        model = MockChatModel(
+            [
+                _make_response(
+                    "Looks correct\n<score>A</score>",
+                    token="A",
+                    alternatives=[
+                        {"token": "A", "logprob": -0.05},
+                        {"token": "B", "logprob": -2.0},
+                    ],
+                )
+            ]
+        )
+        verifier = LLMAsVerifier(model=model, criteria=[CRITERION])
+
+        result = verifier(
+            task="What is 2 + 2?",
+            candidates={"answer": "The answer is 4."},
+        )
+
+        prob_a = math.exp(-0.05)
+        prob_b = math.exp(-2.0)
+        expected_value = (20 * prob_a + 19 * prob_b) / (prob_a + prob_b)
+        expected_score = (expected_value - 1) / 19
+        assert result.score == pytest.approx(expected_score)
+
+    def test_single_candidate_uses_last_score_tag_in_logprobs(self):
+        model = MockChatModel(
+            [
+                _make_content_response(
+                    "Example <score>T</score>\nFinal\n<score>A</score>",
+                    [
+                        {"token": "Example ", "logprob": -0.1, "top_logprobs": []},
+                        {"token": "<score>", "logprob": -0.1, "top_logprobs": []},
+                        {
+                            "token": "T",
+                            "logprob": -0.01,
+                            "top_logprobs": [
+                                {"token": "T", "logprob": -0.01},
+                                {"token": "A", "logprob": -5.0},
+                            ],
+                        },
+                        {
+                            "token": "</score>\nFinal\n",
+                            "logprob": -0.1,
+                            "top_logprobs": [],
+                        },
+                        {"token": "<score>", "logprob": -0.1, "top_logprobs": []},
+                        {
+                            "token": "A",
+                            "logprob": -0.05,
+                            "top_logprobs": [
+                                {"token": "A", "logprob": -0.05},
+                                {"token": "B", "logprob": -2.0},
+                            ],
+                        },
+                        {"token": "</score>", "logprob": -0.1, "top_logprobs": []},
+                    ],
+                )
+            ]
+        )
+        verifier = LLMAsVerifier(
+            model=model,
+            criteria=[CRITERION],
+            strict_logprobs=True,
+        )
+
+        result = verifier(
+            task="What is 2 + 2?",
+            candidates={"answer": "The answer is 4."},
+        )
+
+        evidence = result.criteria_results[0].attempts[0].evidence["answer"]
+        assert evidence.method == "logprobs"
+        assert evidence.raw_token == "A"
+        assert result.score > 0.9
+
+    def test_single_candidate_uses_last_score_tag_in_text_fallback(self):
+        model = MockChatModel(
+            [
+                _make_response(
+                    "Example <score>T</score>\nFinal\n<score>A</score>",
+                    token=None,
+                )
+            ]
+        )
+        verifier = LLMAsVerifier(model=model, criteria=[CRITERION])
+
+        result = verifier(
+            task="What is 2 + 2?",
+            candidates={"answer": "The answer is 4."},
+        )
+
+        evidence = result.criteria_results[0].attempts[0].evidence["answer"]
+        assert evidence.method == "text"
+        assert evidence.raw_token == "A"
+        assert result.score == 1.0
+
+    def test_single_candidate_extracts_fused_tag_score_token(self):
+        model = MockChatModel(
+            [
+                _make_content_response(
+                    "Analysis\n<score>A</score>",
+                    [
+                        {"token": "Analysis", "logprob": -0.1, "top_logprobs": []},
+                        {"token": "\n<score", "logprob": -0.1, "top_logprobs": []},
+                        {
+                            "token": ">A",
+                            "logprob": -0.05,
+                            "top_logprobs": [
+                                {"token": ">A", "logprob": -0.05},
+                                {"token": ">T", "logprob": -2.0},
+                            ],
+                        },
+                        {"token": "</score>", "logprob": -0.1, "top_logprobs": []},
+                    ],
+                )
+            ]
+        )
+        verifier = LLMAsVerifier(
+            model=model,
+            criteria=[CRITERION],
+            strict_logprobs=True,
+        )
+
+        result = verifier(
+            task="What is 2 + 2?",
+            candidates={"answer": "The answer is 4."},
+        )
+
+        evidence = result.criteria_results[0].attempts[0].evidence["answer"]
+        assert evidence.method == "logprobs"
+        assert evidence.raw_token == ">A"
+        assert set(evidence.token_probabilities) == {"A", "T"}
+        assert 0.5 < result.score < 1.0
+
+    def test_missing_score_tag_falls_back_to_neutral_score(self):
+        model = MockChatModel([_make_response("No score here", token=None)])
+        verifier = LLMAsVerifier(model=model, criteria=[CRITERION])
+
+        result = verifier(
+            task="What is 2 + 2?",
+            candidates={"answer": "The answer is 4."},
+        )
+
+        evidence = result.criteria_results[0].attempts[0].evidence["answer"]
+        assert evidence.method == "default"
+        assert result.score == 0.5
+        assert result.verdict == "uncertain"
 
     def test_trajectory_analysis_preset_sets_default_note(self):
         verifier = LLMAsVerifier.trajectory_analysis(
@@ -652,7 +825,7 @@ class TestLLMAsVerifier:
         )
 
         with patch(
-            "msgflux.generation.verifiers.llm_as_a_verifier.Model.chat_completion"
+            "msgflux.evaluate.metrics.llm_as_a_verifier.Model.chat_completion"
         ) as mock_chat_completion:
             mock_chat_completion.return_value = model
             verifier = LLMAsVerifier(

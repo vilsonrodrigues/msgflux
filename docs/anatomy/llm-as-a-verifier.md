@@ -1,7 +1,7 @@
 # LLM-as-a-Verifier
 
-`src/msgflux/generation/verifiers/llm_as_a_verifier.py` is the first verifier
-module in msgFlux.
+`src/msgflux/evaluate/metrics/llm_as_a_verifier.py` is the first verifier
+metric module in msgFlux.
 
 At a high level, it turns a verification task into a reusable runtime with four
 main jobs:
@@ -209,6 +209,10 @@ The verifier therefore uses a layered extraction strategy:
 2. try to find the matching score entry directly in `logprobs`
 3. fall back to finding the expected score token near the closing tag
 4. if strict mode is disabled, fall back to text-only extraction
+
+The parser uses the last score block in the response, matching the
+LLM-as-a-Verifier reference, so a tag example quoted earlier in the analysis
+does not shadow the final verdict.
 
 This is also why the parser tolerates malformed openings such as:
 

@@ -1,3 +1,5 @@
+"""Evaluation metrics built on top of msgFlux models."""
+
 from .formatters import format_swe_bench_trajectory, format_terminal_trajectory
 from .llm_as_a_verifier import (
     ANSWER_RERANKING_CRITERIA,

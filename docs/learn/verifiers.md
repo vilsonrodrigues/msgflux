@@ -21,7 +21,7 @@ either a verdict, a winner, or a tournament ranking.
 ```python
 # pip install msgflux
 import msgflux as mf
-from msgflux.generation.verifiers import LLMAsVerifier, VerificationCriterion
+from msgflux.evaluate.metrics import LLMAsVerifier, VerificationCriterion
 
 # mf.load_dotenv()
 
@@ -176,7 +176,7 @@ Use this to reduce noise:
 `granularity` controls how many levels exist in the score scale.
 
 ```python
-from msgflux.generation.verifiers import LLMAsVerifier, ScoreScale
+from msgflux.evaluate.metrics import LLMAsVerifier, ScoreScale
 
 verifier = LLMAsVerifier.answer_reranking(
     model="openai/gpt-4.1-mini",
@@ -294,7 +294,7 @@ You can replace the default prompt with `prompt_builder`. The builder receives a
 score scale, context, and optional verifier instructions.
 
 ```python
-from msgflux.generation.verifiers import (
+from msgflux.evaluate.metrics import (
     LLMAsVerifier,
     VerificationCriterion,
     VerificationPromptInput,
@@ -335,7 +335,7 @@ Each preset still returns a normal `LLMAsVerifier`, so you can override
 the model request kwargs.
 
 ```python
-from msgflux.generation.verifiers import LLMAsVerifier
+from msgflux.evaluate.metrics import LLMAsVerifier
 
 trajectory = LLMAsVerifier.trajectory_analysis(
     model="openai/gpt-4.1-mini",
@@ -455,7 +455,7 @@ Keep the task or issue description in `task`. Use the helpers to build each
 candidate string from commands, outputs, patch text, and final answer.
 
 ```python
-from msgflux.generation.verifiers import (
+from msgflux.evaluate.metrics import (
     LLMAsVerifier,
     format_terminal_trajectory,
 )
@@ -485,7 +485,7 @@ result = verifier(
 ```
 
 ```python
-from msgflux.generation.verifiers import (
+from msgflux.evaluate.metrics import (
     LLMAsVerifier,
     format_swe_bench_trajectory,
 )
