@@ -1,5 +1,18 @@
 """Evaluation metrics built on top of msgFlux models."""
 
+from .auto_evaluation import CompleteAndGrounded, SemanticF1
+from .deterministic import (
+    EM,
+    F1,
+    HotPotF1,
+    answer_exact_match,
+    answer_passage_match,
+    em_score,
+    f1_score,
+    hotpot_f1_score,
+    normalize_text,
+    precision_score,
+)
 from .formatters import format_swe_bench_trajectory, format_terminal_trajectory
 from .llm_as_a_verifier import (
     ANSWER_RERANKING_CRITERIA,
@@ -20,6 +33,7 @@ from .llm_as_a_verifier import (
     TRAJECTORY_ANALYSIS_GROUND_TRUTH_NOTE,
     CriterionVerification,
     LLMAsVerifier,
+    LLMAsVerifierMetric,
     ScoreEvidence,
     ScoreScale,
     TournamentMatch,
@@ -29,15 +43,31 @@ from .llm_as_a_verifier import (
     VerificationPromptInput,
     VerifierResult,
     default_prompt_builder,
+    llm_as_verifier_metric,
 )
+from .results import MetricResult
 
 __all__ = [
+    "CompleteAndGrounded",
+    "EM",
+    "F1",
+    "HotPotF1",
+    "MetricResult",
+    "SemanticF1",
+    "answer_exact_match",
+    "answer_passage_match",
+    "em_score",
+    "f1_score",
+    "hotpot_f1_score",
+    "normalize_text",
+    "precision_score",
     "ANSWER_RERANKING_CRITERIA",
     "ANSWER_RERANKING_EXTRA_INSTRUCTIONS",
     "CriterionVerification",
     "GROUNDED_ANSWER_VERIFICATION_CRITERIA",
     "GROUNDED_ANSWER_VERIFICATION_GROUND_TRUTH_NOTE",
     "LLMAsVerifier",
+    "LLMAsVerifierMetric",
     "PATCH_SELECTION_CRITERIA",
     "PATCH_SELECTION_GROUND_TRUTH_NOTE",
     "ScoreEvidence",
@@ -59,6 +89,7 @@ __all__ = [
     "VerificationPromptInput",
     "VerifierResult",
     "default_prompt_builder",
+    "llm_as_verifier_metric",
     "format_swe_bench_trajectory",
     "format_terminal_trajectory",
 ]

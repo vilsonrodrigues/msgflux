@@ -2,15 +2,18 @@ import asyncio
 import math
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from msgflux.core.dotdict import dotdict
+from msgflux.core.examples import Example
 from msgflux.evaluate.metrics import (
     ANSWER_RERANKING_CRITERIA,
     GROUNDED_ANSWER_VERIFICATION_CRITERIA,
     LLMAsVerifier,
+    LLMAsVerifierMetric,
     PATCH_SELECTION_CRITERIA,
     ScoreScale,
     SWE_BENCH_VERIFIED_CRITERIA,
@@ -23,6 +26,7 @@ from msgflux.evaluate.metrics import (
     default_prompt_builder,
     format_swe_bench_trajectory,
     format_terminal_trajectory,
+    llm_as_verifier_metric,
 )
 from msgflux.models.base import BaseModel
 from msgflux.models.gateway import ModelGateway
@@ -1102,3 +1106,71 @@ class TestLLMAsVerifier:
                 criteria=[CRITERION],
                 model_request_kwargs={"stream": True},
             )
+
+
+class TestLLMAsVerifierMetric:
+    @staticmethod
+    def _passing_response():
+        return _make_response(
+            "Looks correct\n<score>A</score>",
+            token="A",
+            alternatives=[{"token": "A", "logprob": -0.01}],
+        )
+
+    @staticmethod
+    def _failing_response():
+        return _make_response(
+            "Looks incorrect\n<score>T</score>",
+            token="T",
+            alternatives=[{"token": "T", "logprob": -0.01}],
+        )
+
+    def test_as_metric_returns_score_and_feedback(self):
+        model = MockChatModel([self._passing_response()])
+        verifier = LLMAsVerifier(model=model, criteria=[CRITERION])
+        metric = verifier.as_metric()
+        example = Example("What is 2 + 2?", "4")
+
+        score, feedback = metric(example, "The answer is 4.")
+
+        assert isinstance(metric, LLMAsVerifierMetric)
+        assert score > 0.9
+        assert feedback == {"feedback": "pass"}
+        assert "What is 2 + 2?" in model.calls[0]["messages"]
+        assert "The answer is 4." in model.calls[0]["messages"]
+
+    def test_as_metric_binarizes_score_when_trace_is_set(self):
+        model = MockChatModel([self._passing_response(), self._failing_response()])
+        verifier = LLMAsVerifier(model=model, criteria=[CRITERION])
+        metric = verifier.as_metric(threshold=0.7)
+        example = SimpleNamespace(question="What is 2 + 2?", answer="4")
+
+        score, _ = metric(example, {"answer": "4"})
+        assert isinstance(score, float)
+        assert score > 0.9
+
+        gated, feedback = metric.forward(example, {"answer": "4"}, trace=object())
+        assert gated is False
+        assert feedback == {"feedback": "fail"}
+
+    def test_llm_as_verifier_metric_factory_accepts_options(self):
+        model = MockChatModel([self._passing_response()])
+        verifier = LLMAsVerifier(model=model, criteria=[CRITERION])
+        metric = llm_as_verifier_metric(
+            verifier,
+            criteria=[SECOND_CRITERION],
+            threshold=0.8,
+        )
+
+        score, feedback = metric(Example("What is 2 + 2?", "4"), "4")
+
+        assert score > 0.9
+        assert feedback == {"feedback": "pass"}
+        assert metric.threshold == 0.8
+        assert "the candidate fully answers the task" in model.calls[0]["messages"]
+
+    def test_as_metric_validates_threshold(self):
+        verifier = LLMAsVerifier(model=MockChatModel([]), criteria=[CRITERION])
+
+        with pytest.raises(ValueError, match="threshold"):
+            verifier.as_metric(threshold=1.5)

@@ -586,6 +586,9 @@ Use it as a reusable feedback signal for future optimizer integrations.
 - provide a reusable reward signal
 - score prompt variants
 - compare sampled candidates during search or optimization
+- wrap it as a metric callable with `verifier.as_metric()` or
+  `llm_as_verifier_metric(verifier)`; see
+  [Evaluation Metrics](evaluation_metrics.md#llm-as-a-verifier-as-a-metric)
 
 ## When Not to Use
 

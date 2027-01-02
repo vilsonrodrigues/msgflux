@@ -16,6 +16,7 @@ from msgflux.models.model import Model
 from msgflux.models.types import ChatCompletionModel
 
 from . import pivot_tournament as ppt
+from .results import MetricResult
 
 ModelLike = Union[str, ChatCompletionModel, ModelGateway]
 
@@ -867,6 +868,33 @@ class LLMAsVerifier:
         )
 
         return self._build_result(criterion_results, labels)
+
+    def as_metric(
+        self,
+        *,
+        criteria: Optional[Sequence[VerificationCriterion]] = None,
+        context: Optional[Mapping[str, Any]] = None,
+        ground_truth_note: Optional[str] = None,
+        extra_instructions: Optional[str] = None,
+        candidate_key: str = "prediction",
+        threshold: Optional[float] = None,
+    ) -> "LLMAsVerifierMetric":
+        """Return a DSPy/optimizer-compatible metric wrapping this verifier.
+
+        The returned callable accepts ``(example, prediction, trace=None)`` and
+        returns ``(score, {"feedback": verdict})``. With ``trace`` set, the
+        score is binarized using ``threshold`` (default: ``pass_threshold``),
+        matching DSPy semantic metric behavior during optimization.
+        """
+        return llm_as_verifier_metric(
+            self,
+            criteria=criteria,
+            context=context,
+            ground_truth_note=ground_truth_note,
+            extra_instructions=extra_instructions,
+            candidate_key=candidate_key,
+            threshold=threshold,
+        )
 
     def select_best(
         self,
@@ -1916,6 +1944,118 @@ class LLMAsVerifier:
             "model_provider": getattr(self.model, "provider", None),
             "model_id": getattr(self.model, "model_id", None),
         }
+
+
+def _metric_task_value(example: Any) -> Any:
+    if isinstance(example, Mapping):
+        if "inputs" in example:
+            return example["inputs"]
+        if "question" in example:
+            return example["question"]
+        return example
+    inputs = getattr(example, "inputs", None)
+    if inputs is not None and not callable(inputs):
+        return inputs
+    question = getattr(example, "question", None)
+    if question is not None and not callable(question):
+        return question
+    return example
+
+
+def _metric_prediction_value(prediction: Any) -> Any:
+    if isinstance(prediction, Mapping) and "answer" in prediction:
+        return prediction["answer"]
+    if hasattr(prediction, "answer"):
+        return prediction.answer
+    consume = getattr(prediction, "consume", None)
+    if callable(consume):
+        consumed = consume()
+        if consumed is not prediction:
+            return _metric_prediction_value(consumed)
+    return prediction
+
+
+class LLMAsVerifierMetric:
+    """Callable metric adapter around an :class:`LLMAsVerifier`.
+
+    Matching DSPy's semantic metric pattern, evaluation (``trace=None``)
+    returns the continuous verifier score while optimization (``trace`` not
+    ``None``) binarizes the score against ``threshold``. Both modes return
+    ``(score, {"feedback": verdict})`` so the metric works with msgflux
+    optimizers and exposes the verifier verdict for reflection.
+    """
+
+    def __init__(
+        self,
+        verifier: "LLMAsVerifier",
+        *,
+        criteria: Optional[Sequence[VerificationCriterion]] = None,
+        context: Optional[Mapping[str, Any]] = None,
+        ground_truth_note: Optional[str] = None,
+        extra_instructions: Optional[str] = None,
+        candidate_key: str = "prediction",
+        threshold: Optional[float] = None,
+    ) -> None:
+        if threshold is None:
+            threshold = verifier.pass_threshold
+        if not 0 <= threshold <= 1:
+            raise ValueError("`threshold` must be between 0 and 1")
+        self.verifier = verifier
+        self.criteria = criteria
+        self.context = context
+        self.ground_truth_note = ground_truth_note
+        self.extra_instructions = extra_instructions
+        self.candidate_key = candidate_key
+        self.threshold = threshold
+
+    def __call__(
+        self,
+        example: Any,
+        prediction: Any,
+        trace: Any = None,
+    ) -> MetricResult:
+        return self.forward(example, prediction, trace=trace)
+
+    def forward(
+        self,
+        example: Any,
+        prediction: Any,
+        trace: Any = None,
+    ) -> MetricResult:
+        result = self.verifier(
+            task=_metric_task_value(example),
+            candidates={self.candidate_key: _metric_prediction_value(prediction)},
+            criteria=self.criteria,
+            context=self.context,
+            ground_truth_note=self.ground_truth_note,
+            extra_instructions=self.extra_instructions,
+        )
+        score: float | bool = (
+            result.score if trace is None else result.score >= self.threshold
+        )
+        return MetricResult(score, {"feedback": result.verdict})
+
+
+def llm_as_verifier_metric(
+    verifier: "LLMAsVerifier",
+    *,
+    criteria: Optional[Sequence[VerificationCriterion]] = None,
+    context: Optional[Mapping[str, Any]] = None,
+    ground_truth_note: Optional[str] = None,
+    extra_instructions: Optional[str] = None,
+    candidate_key: str = "prediction",
+    threshold: Optional[float] = None,
+) -> LLMAsVerifierMetric:
+    """Wrap an ``LLMAsVerifier`` as a ``metric(example, prediction)`` callable."""
+    return LLMAsVerifierMetric(
+        verifier,
+        criteria=criteria,
+        context=context,
+        ground_truth_note=ground_truth_note,
+        extra_instructions=extra_instructions,
+        candidate_key=candidate_key,
+        threshold=threshold,
+    )
 
 
 def _render_prompt_value(value: Any) -> str:
