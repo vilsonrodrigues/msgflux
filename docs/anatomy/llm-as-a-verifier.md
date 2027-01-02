@@ -92,11 +92,14 @@ That input contains:
 - optional `context`
 - optional verifier-level instructions
 
-The default builder always explains:
+The default builder follows the LLM-as-a-Verifier prompt layout:
 
-- the criterion being judged
-- the valid score-token range
-- the exact tag format expected at the end
+- task description and candidate trajectories first
+- the reference 20-point A..T rating rubric (`ScoreScale.letter(20)`)
+- the single criterion being judged at the tail, preserving the longest shared
+  prompt prefix across criteria
+- the exact score tags expected at the end, using spaces and the
+  `score_format` placeholder (for example `<score_A> LETTER_A_TO_T </score_A>`)
 
 This is why the verifier can support custom prompting without changing the rest
 of the execution pipeline. The builder is only responsible for prompt text; the
@@ -162,15 +165,32 @@ That boundary is intentional:
 - two candidates -> pairwise comparison
 - more than two candidates -> tournament selection
 
-`select_best(...)` and `aselect_best(...)` implement the tournament layer on top
-of the base verifier. They run pairwise matches, accumulate wins, and use
-average score as a tiebreaker.
+`select_best(...)` and `aselect_best(...)` implement the LLM-as-a-Verifier
+Probabilistic Pivot Tournament on top of the base verifier:
+
+1. Sample a random Hamiltonian cycle with `seed` and score its adjacent
+   directed pairs (the ring pass). Every candidate appears once in each prompt
+   slot, canceling positional bias around the ring.
+2. Rank candidates by ring-pass mean preference `w_i / c_i` and take the top
+   `pivots` as the pivot set.
+3. Score every non-pivot-versus-pivot and pivot-versus-pivot pair, then
+   aggregate all ring and pivot-round comparisons into the same `w_i`, `c_i`.
+4. Convert each pair of continuous rewards into a Bradley-Terry soft win,
+   `p(R_a, R_b) = sigmoid(R_a - R_b)`, and return the candidate with the highest
+   normalized mean preference `w_i / c_i` as the winner.
+
+The resulting `TournamentResult.wins` contains that normalized mean preference
+per candidate, and `TournamentResult.ranking` orders candidates by it.
+
+Repeated verifications alternate the A/B prompt slots on odd repetitions so
+slot bias also cancels within each directed comparison. Scoring is two-phase
+because the pivots depend on the ring-pass results.
 
 The tournament layer can also fan out its pairwise matches concurrently. That
 means a multi-candidate selection now has two concurrency layers:
 
 - concurrent attempts inside each verifier call
-- concurrent pairwise matches across the tournament
+- concurrent directed matches across the tournament
 
 This keeps the core verifier simple instead of making `__call__` return
 different shapes for different candidate counts.

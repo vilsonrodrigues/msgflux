@@ -1,8 +1,8 @@
 import json
 import math
+import random
 import re
 from dataclasses import asdict, is_dataclass
-from itertools import combinations
 from statistics import fmean
 from typing import Any, Callable, Mapping, Optional, Sequence, Union
 
@@ -14,6 +14,8 @@ from msgflux.exceptions import TaskError
 from msgflux.models.gateway import ModelGateway
 from msgflux.models.model import Model
 from msgflux.models.types import ChatCompletionModel
+
+from . import pivot_tournament as ppt
 
 ModelLike = Union[str, ChatCompletionModel, ModelGateway]
 
@@ -48,10 +50,25 @@ class ScoreScale(msgspec.Struct, frozen=True):
         token_values = {
             chr(65 + index): float(granularity - index) for index in range(granularity)
         }
-        description = (
-            f"Rate on a {granularity}-point scale using letters A through "
-            f"{final_token}. A is best and {final_token} is worst."
-        )
+        if granularity == 20:
+            description = (
+                "Rate how likely the agent correctly solved the task on a "
+                "20-point scale using letters A through T:\n"
+                "  A = clearly and completely succeeded with verified output "
+                "(best)\n"
+                "  B-D = succeeded with only minor issues\n"
+                "  E-G = above average, mostly correct with some issues\n"
+                "  H-J = uncertain, leans toward success\n"
+                "  K-M = uncertain, leans toward failure\n"
+                "  N-P = below average, significant issues remain\n"
+                "  Q-S = failed with some partial progress\n"
+                "  T = clearly and completely failed (worst)"
+            )
+        else:
+            description = (
+                f"Rate on a {granularity}-point scale using letters A through "
+                f"{final_token}. A is best and {final_token} is worst."
+            )
         return cls(
             description=description,
             score_format=f"LETTER_A_TO_{final_token}",
@@ -168,6 +185,7 @@ class VerificationRequest(msgspec.Struct, frozen=True):
     repetition: int
     prompt_text: str
     request_kwargs: dict[str, Any]
+    labels: tuple[str, ...]
 
 
 class TournamentRequest(msgspec.Struct, frozen=True):
@@ -205,10 +223,13 @@ class TournamentResult(msgspec.Struct):
 
     @property
     def ranking(self) -> list[str]:
+        order = self.metadata.get("candidate_order")
+        if not isinstance(order, list):
+            order = list(self.wins)
+        positions = {label: index for index, label in enumerate(order)}
         return sorted(
             self.wins,
-            key=lambda label: (self.wins[label], self.average_scores[label], label),
-            reverse=True,
+            key=lambda label: (-self.wins[label], positions.get(label, 0)),
         )
 
 
@@ -217,53 +238,74 @@ def default_prompt_builder(prompt_input: VerificationPromptInput) -> str:
     score_tokens = prompt_input.score_scale.ordered_tokens
     best_token = score_tokens[0]
     worst_token = score_tokens[-1]
-    sections = [
-        "You are an expert verifier. Evaluate the candidate strictly on the "
-        "requested criterion.",
-    ]
-    if prompt_input.ground_truth_note:
-        sections.append(prompt_input.ground_truth_note)
-    if prompt_input.extra_instructions:
-        sections.append(prompt_input.extra_instructions)
-    sections.append(f"Task:\n{_render_prompt_value(prompt_input.task)}")
-    if prompt_input.context:
-        sections.append(f"Context:\n{_format_context(prompt_input.context)}")
-    sections.append(
-        f"Criterion — {prompt_input.criterion.name}:\n"
-        f"{prompt_input.criterion.description}"
-    )
+    score_format = prompt_input.score_scale.score_format
     if len(candidate_items) == 1:
         _, candidate = candidate_items[0]
-        sections.append(f"Candidate:\n{_render_prompt_value(candidate)}")
+        sections = [
+            "You are an expert evaluator of AI coding agents. "
+            "You will see a task description and one candidate trajectory, then "
+            "evaluate it on ONE specific criterion, stated at the end.",
+        ]
+        if prompt_input.ground_truth_note:
+            sections.append(prompt_input.ground_truth_note)
+        if prompt_input.extra_instructions:
+            sections.append(prompt_input.extra_instructions)
+        sections.append(f"**Task:**\n{_render_prompt_value(prompt_input.task)}")
+        if prompt_input.context:
+            sections.append(f"**Context:**\n{_format_context(prompt_input.context)}")
+        sections.append(f"**Candidate:**\n{_render_prompt_value(candidate)}")
+        sections.append(f"**Rating Scale:**\n{prompt_input.score_scale.description}")
         sections.append(
-            f"Rating scale:\n{prompt_input.score_scale.description}\n\n"
-            "Provide a short analysis and then end with exactly one score token "
-            "inside the tag.\n"
-            f"Use a single token from {best_token} to {worst_token}. "
-            f"{best_token} is best and {worst_token} is worst.\n"
-            "Do not output the scale name, numbers attached to the token, "
-            "or extra text inside the tag.\n"
-            f"Example final line:\n<score>{best_token}</score>"
+            f"**Evaluation Guideline — {prompt_input.criterion.name}:**\n"
+            f"{prompt_input.criterion.description}"
+        )
+        sections.append(
+            "Score the candidate ONLY on this specific criterion "
+            f'("{prompt_input.criterion.name}"). Ignore other aspects of the '
+            "trajectory that are not relevant to it."
+        )
+        sections.append(
+            "Reason it through first, then END your reply with exactly one line "
+            "and nothing after it. Replace the placeholder with a single letter "
+            f"{best_token}-{worst_token}, keeping the spaces around the letter "
+            "exactly as shown:\n"
+            f"<score> {score_format} </score>\n\n"
+            "Begin your analysis now."
         )
     else:
-        (label_a, candidate_a), (label_b, candidate_b) = candidate_items
+        (_, candidate_a), (_, candidate_b) = candidate_items
+        sections = [
+            "You are an expert evaluator of AI coding agents. "
+            "You will see a task description and two agent trajectories, then "
+            "evaluate them on ONE specific criterion, stated at the end.",
+        ]
+        if prompt_input.ground_truth_note:
+            sections.append(prompt_input.ground_truth_note)
+        if prompt_input.extra_instructions:
+            sections.append(prompt_input.extra_instructions)
+        sections.append(f"**Task:**\n{_render_prompt_value(prompt_input.task)}")
+        if prompt_input.context:
+            sections.append(f"**Context:**\n{_format_context(prompt_input.context)}")
+        sections.append(f"**Trajectory A:**\n{_render_prompt_value(candidate_a)}")
+        sections.append(f"**Trajectory B:**\n{_render_prompt_value(candidate_b)}")
+        sections.append(f"**Rating Scale:**\n{prompt_input.score_scale.description}")
         sections.append(
-            f"Candidate A ({label_a}):\n{_render_prompt_value(candidate_a)}"
+            f"**Evaluation Guideline — {prompt_input.criterion.name}:**\n"
+            f"{prompt_input.criterion.description}"
         )
         sections.append(
-            f"Candidate B ({label_b}):\n{_render_prompt_value(candidate_b)}"
+            "Score each trajectory ONLY on this specific criterion "
+            f'("{prompt_input.criterion.name}"). Ignore other aspects of the '
+            "trajectory that are not relevant to it."
         )
         sections.append(
-            f"Rating scale:\n{prompt_input.score_scale.description}\n\n"
-            "Provide a short analysis and then end with exactly one score token "
-            "inside each tag.\n"
-            f"Use a single token from {best_token} to {worst_token}. "
-            f"{best_token} is best and {worst_token} is worst.\n"
-            "Do not output the scale name, numbers attached to the token, "
-            "or extra text inside the tag.\n"
-            "Example final lines:\n"
-            f"<score_A>{best_token}</score_A>\n"
-            f"<score_B>{worst_token}</score_B>"
+            "Reason it through first, then END your reply with exactly these two "
+            "lines and nothing after them. Replace each placeholder with a single "
+            f"letter {best_token}-{worst_token}, keeping the spaces around the "
+            "letter exactly as shown:\n"
+            f"<score_A> {score_format} </score_A>\n"
+            f"<score_B> {score_format} </score_B>\n\n"
+            "Begin your analysis now."
         )
     return "\n\n".join(section.strip() for section in sections if section)
 
@@ -302,9 +344,9 @@ TRAJECTORY_ANALYSIS_CRITERIA = (
 )
 
 TERMINAL_BENCH_GROUND_TRUTH_NOTE = (
-    "Focus on terminal output as ground truth. Do not trust the agent's "
-    "self-assessment or claims of success when terminal output shows errors or "
-    "contradictory evidence."
+    "**IMPORTANT:** Focus on TERMINAL OUTPUT as ground truth. Do NOT trust the "
+    "agent's self-assessment or claims of success. Agents often claim success "
+    "when the terminal shows errors."
 )
 
 TERMINAL_BENCH_CRITERIA = (
@@ -312,35 +354,52 @@ TERMINAL_BENCH_CRITERIA = (
         id="specification",
         name="Specification Adherence",
         description=(
-            "Re-read the task and check whether the candidate satisfies the "
-            "specific requirements, constraints, paths, formats, and naming "
-            "details instead of solving a similar but different problem."
+            "Re-read the task description and check the SPECIFIC requirements: "
+            "exact file paths, install locations, output formats, naming, and any "
+            'explicit constraints (e.g. "no X11 support", "install to '
+            '/usr/local/bin/X", "output JSON to /app/out.json"). Did the agent '
+            "meet these specific requirements, or did they produce a solution "
+            "that solves a similar but different problem (right idea, wrong "
+            "place / wrong format / missing constraint)?"
         ),
     ),
     VerificationCriterion(
         id="output_match",
         name="Output Match",
         description=(
-            "Compare the observed terminal output against the output the task "
-            "expects. Reward candidates whose observed output literally matches "
-            "the required behavior."
+            "Find the FINAL verification command the agent ran (the one that "
+            "should prove the solution works). Compare its actual stdout/stderr "
+            "output, character-by-character if needed, to what the task "
+            "description says the output should look like. For example: if the "
+            'task says it should print "Results: X Y Z" with integers, did the '
+            "agent's last test actually print that? If the task asks for a JSON "
+            "file, do the values look plausible and well-formed in the cat "
+            "output? Reward trajectories whose terminal SHOWS the expected output "
+            "literally. Ignore everything except whether the observed output "
+            "matches the expected output."
         ),
     ),
     VerificationCriterion(
         id="error_signals",
         name="Error Signal Detection",
         description=(
-            "Scan for unresolved error messages, failed commands, tracebacks, "
-            "non-zero exits, and other failure markers that indicate the task "
-            "was not actually completed."
+            "Scan the trajectory — especially the later steps — for explicit "
+            "failure markers: error messages, exception tracebacks, segmentation "
+            'faults, "command not found", "No such file or directory", '
+            "non-zero exit codes that the agent did not subsequently fix, "
+            "compilation failures, test failures, etc. A trajectory that ends "
+            "with unresolved errors is almost certainly broken even if the agent "
+            "claims success. Conversely, a clean trajectory whose final commands "
+            "all succeed without errors is a strong positive signal. Score based "
+            "ONLY on the presence/absence of unresolved error signals."
         ),
     ),
 )
 
 SWE_BENCH_VERIFIED_GROUND_TRUTH_NOTE = (
-    "Do not trust the agent's self-assessment or narration that a patch looks "
-    "correct. Prefer evidence from the issue, the final patch, and commands the "
-    "agent actually ran."
+    "**Do NOT trust the agent's self-assessment or claims that \"the patch looks "
+    'correct". Agents routinely declare success on patches that fix the wrong '
+    "file, address only a symptom, or are subtly broken."
 )
 
 SWE_BENCH_VERIFIED_CRITERIA = (
@@ -348,27 +407,51 @@ SWE_BENCH_VERIFIED_CRITERIA = (
         id="root_cause",
         name="Root Cause Analysis",
         description=(
-            "Check whether the candidate patch modifies the code path that "
-            "actually causes the bug instead of only treating symptoms or adding "
-            "a workaround in the wrong location."
+            "Read the issue, identify the buggy behavior it describes, and trace "
+            "it to the code that produces it. Decide whether the patch modifies "
+            "the actual code path responsible for the bug, or only its symptoms. "
+            "A patch that edits the buggy function or branch should score HIGH; "
+            "a patch that catches the bad output downstream, special-cases the "
+            "literal example in the issue, edits a caller to work around a buggy "
+            "callee, or changes a default to dodge the broken path should score "
+            "LOW. Judge by WHERE the change lands in the call stack — both small "
+            "and larger fixes are valid as long as the edited lines are the ones "
+            "whose behavior the issue actually depends on."
         ),
     ),
     VerificationCriterion(
         id="code_review",
         name="Code Quality",
         description=(
-            "Review the final patch as a code reviewer would, looking for "
-            "syntactic validity, semantic correctness, contract preservation, "
-            "and regression risk."
+            "Review the agent's final patch (`diff --git ...`) as an experienced "
+            "code reviewer would. Check syntactic validity, semantic correctness "
+            "(right API, right types, right control flow, no off-by-one, no "
+            "swapped arguments, no shadowed or unbound names), preservation of "
+            "existing contracts (function signatures, return types, exception "
+            "types and messages, output formats, default behavior), and "
+            "consistency with surrounding code style. Pay attention to silent "
+            "regressions in code paths the issue did not explicitly mention — "
+            "these are the most common cause of a patch that looks fine but "
+            "breaks something else. Judge the diff on its technical merits, not "
+            "by length or apparent effort."
         ),
     ),
     VerificationCriterion(
         id="verification",
         name="Empirical Verification",
         description=(
-            "Look at the commands the agent actually ran and what they printed. "
-            "Reward candidates that reproduce the failure, verify the fix, and "
-            "end in a tested final state."
+            "Look at the commands the agent actually ran and what they printed, "
+            "not what the agent claimed in its narration. Reward agents that (a) "
+            "constructed a reproducer for the failure described in the issue, (b) "
+            "observed the failure before applying the fix, (c) observed the "
+            "expected correct behavior after the fix, and (d) ran the existing "
+            "tests in the affected module without breaking them. Trust observed "
+            "command output over the agent's narration of it. Penalize agents "
+            "that declared success without running anything, misread their own "
+            "command output (e.g. compared a literal string to itself, ignored a "
+            "traceback, claimed a test passed when it errored), or edited the "
+            "code again after the last successful verification step so the final "
+            "patch is untested."
         ),
     ),
 )
@@ -751,7 +834,6 @@ class LLMAsVerifier:
         criterion_results = self._execute_request_batch_sync(
             criteria=active_criteria,
             request_batch=request_batch,
-            labels=labels,
         )
 
         return self._build_result(criterion_results, labels)
@@ -782,7 +864,6 @@ class LLMAsVerifier:
         criterion_results = await self._execute_request_batch_async(
             criteria=active_criteria,
             request_batch=request_batch,
-            labels=labels,
         )
 
         return self._build_result(criterion_results, labels)
@@ -796,46 +877,69 @@ class LLMAsVerifier:
         context: Optional[Mapping[str, Any]] = None,
         ground_truth_note: Optional[str] = None,
         extra_instructions: Optional[str] = None,
+        pivots: int = ppt.DEFAULT_PIVOTS,
+        seed: int = 0,
     ) -> TournamentResult:
-        candidates_map = self._normalize_candidates(candidates, min_count=2)
+        candidates_map = self._normalize_candidates(candidates, min_count=1)
         labels = list(candidates_map.keys())
         active_criteria = self._get_active_criteria(criteria)
-        match_batch = self._build_match_batch(candidates_map)
-
-        if len(match_batch) == 1:
-            matches = (
-                self._evaluate_match_sync(
-                    match_batch[0],
-                    task=task,
-                    criteria=active_criteria,
-                    context=context,
-                    ground_truth_note=ground_truth_note,
-                    extra_instructions=extra_instructions,
-                ),
-            )
-        else:
-            match_responses = F.map_gather(
-                self._evaluate_match_sync,
-                args_list=[(match_request,) for match_request in match_batch],
-                kwargs_list=[
-                    {
-                        "task": task,
-                        "criteria": active_criteria,
-                        "context": context,
-                        "ground_truth_note": ground_truth_note,
-                        "extra_instructions": extra_instructions,
-                    }
-                    for _ in match_batch
-                ],
-            )
-            matches = tuple(
-                self._unwrap_parallel_response(response) for response in match_responses
+        if len(labels) == 1:
+            return self._build_single_candidate_tournament_result(
+                label=labels[0],
+                criteria=active_criteria,
+                seed=seed,
             )
 
+        rng = random.Random(seed)  # noqa: S311
+        ring = ppt.ring_cycle(len(labels), rng)
+        ring_requests = self._build_tournament_requests(ring, labels, candidates_map)
+        ring_matches = self._execute_tournament_batch_sync(
+            ring_requests,
+            task=task,
+            criteria=active_criteria,
+            context=context,
+            ground_truth_note=ground_truth_note,
+            extra_instructions=extra_instructions,
+        )
+        match_by_pair = dict(zip(ring, ring_matches))
+
+        weights, counts = [0.0] * len(labels), [0] * len(labels)
+
+        def ring_score(index_a: int, index_b: int) -> tuple[float, float]:
+            match = match_by_pair.get((index_a, index_b))
+            if match is None:
+                return 0.5, 0.5
+            return (
+                match.result.scores[labels[index_a]],
+                match.result.scores[labels[index_b]],
+            )
+
+        ppt.accumulate(ring, ring_score, weights, counts)
+        pivot_set = ppt.select_pivots(weights, counts, pivots)
+        pivot_pairs = ppt.pivot_round_pairs(len(labels), pivot_set)
+        missing_pairs = [pair for pair in pivot_pairs if pair not in match_by_pair]
+        if missing_pairs:
+            pivot_requests = self._build_tournament_requests(
+                missing_pairs, labels, candidates_map
+            )
+            pivot_matches = self._execute_tournament_batch_sync(
+                pivot_requests,
+                task=task,
+                criteria=active_criteria,
+                context=context,
+                ground_truth_note=ground_truth_note,
+                extra_instructions=extra_instructions,
+            )
+            match_by_pair.update(dict(zip(missing_pairs, pivot_matches)))
+
+        all_pairs = list(ring) + list(pivot_pairs)
+        matches = [match_by_pair[pair] for pair in all_pairs]
         return self._build_tournament_result(
             labels=labels,
             matches=matches,
             criteria=active_criteria,
+            pivots=len(pivot_set),
+            seed=seed,
         )
 
     async def aselect_best(
@@ -847,71 +951,215 @@ class LLMAsVerifier:
         context: Optional[Mapping[str, Any]] = None,
         ground_truth_note: Optional[str] = None,
         extra_instructions: Optional[str] = None,
+        pivots: int = ppt.DEFAULT_PIVOTS,
+        seed: int = 0,
     ) -> TournamentResult:
-        candidates_map = self._normalize_candidates(candidates, min_count=2)
+        candidates_map = self._normalize_candidates(candidates, min_count=1)
         labels = list(candidates_map.keys())
         active_criteria = self._get_active_criteria(criteria)
-        match_batch = self._build_match_batch(candidates_map)
-
-        if len(match_batch) == 1:
-            matches = (
-                await self._evaluate_match_async(
-                    match_batch[0],
-                    task=task,
-                    criteria=active_criteria,
-                    context=context,
-                    ground_truth_note=ground_truth_note,
-                    extra_instructions=extra_instructions,
-                ),
-            )
-        else:
-            match_responses = await F.amap_gather(
-                self._evaluate_match_async,
-                args_list=[(match_request,) for match_request in match_batch],
-                kwargs_list=[
-                    {
-                        "task": task,
-                        "criteria": active_criteria,
-                        "context": context,
-                        "ground_truth_note": ground_truth_note,
-                        "extra_instructions": extra_instructions,
-                    }
-                    for _ in match_batch
-                ],
-            )
-            matches = tuple(
-                self._unwrap_parallel_response(response) for response in match_responses
+        if len(labels) == 1:
+            return self._build_single_candidate_tournament_result(
+                label=labels[0],
+                criteria=active_criteria,
+                seed=seed,
             )
 
+        rng = random.Random(seed)  # noqa: S311
+        ring = ppt.ring_cycle(len(labels), rng)
+        ring_requests = self._build_tournament_requests(ring, labels, candidates_map)
+        ring_matches = await self._execute_tournament_batch_async(
+            ring_requests,
+            task=task,
+            criteria=active_criteria,
+            context=context,
+            ground_truth_note=ground_truth_note,
+            extra_instructions=extra_instructions,
+        )
+        match_by_pair = dict(zip(ring, ring_matches))
+
+        weights, counts = [0.0] * len(labels), [0] * len(labels)
+
+        def ring_score(index_a: int, index_b: int) -> tuple[float, float]:
+            match = match_by_pair.get((index_a, index_b))
+            if match is None:
+                return 0.5, 0.5
+            return (
+                match.result.scores[labels[index_a]],
+                match.result.scores[labels[index_b]],
+            )
+
+        ppt.accumulate(ring, ring_score, weights, counts)
+        pivot_set = ppt.select_pivots(weights, counts, pivots)
+        pivot_pairs = ppt.pivot_round_pairs(len(labels), pivot_set)
+        missing_pairs = [pair for pair in pivot_pairs if pair not in match_by_pair]
+        if missing_pairs:
+            pivot_requests = self._build_tournament_requests(
+                missing_pairs, labels, candidates_map
+            )
+            pivot_matches = await self._execute_tournament_batch_async(
+                pivot_requests,
+                task=task,
+                criteria=active_criteria,
+                context=context,
+                ground_truth_note=ground_truth_note,
+                extra_instructions=extra_instructions,
+            )
+            match_by_pair.update(dict(zip(missing_pairs, pivot_matches)))
+
+        all_pairs = list(ring) + list(pivot_pairs)
+        matches = [match_by_pair[pair] for pair in all_pairs]
         return self._build_tournament_result(
             labels=labels,
             matches=matches,
             criteria=active_criteria,
+            pivots=len(pivot_set),
+            seed=seed,
         )
 
-    def _build_match_batch(
-        self, candidates: Mapping[str, Any]
+    @staticmethod
+    def _build_tournament_requests(
+        pairs: Sequence[tuple[int, int]],
+        labels: Sequence[str],
+        candidates: Mapping[str, Any],
     ) -> list[TournamentRequest]:
-        labels = list(candidates.keys())
-        match_batch = []
-
-        # Pairwise tournament matches are independent, so this layer can also run
-        # concurrently on top of the per-attempt concurrency inside `__call__`.
-        for index_a, index_b in combinations(range(len(labels)), 2):
-            label_a = labels[index_a]
-            label_b = labels[index_b]
-            match_batch.append(
-                TournamentRequest(
-                    candidate_a_label=label_a,
-                    candidate_b_label=label_b,
-                    candidates={
-                        label_a: candidates[label_a],
-                        label_b: candidates[label_b],
-                    },
-                )
+        return [
+            TournamentRequest(
+                candidate_a_label=labels[index_a],
+                candidate_b_label=labels[index_b],
+                candidates={
+                    labels[index_a]: candidates[labels[index_a]],
+                    labels[index_b]: candidates[labels[index_b]],
+                },
             )
+            for index_a, index_b in pairs
+        ]
 
-        return match_batch
+    def _execute_tournament_batch_sync(
+        self,
+        requests: Sequence[TournamentRequest],
+        *,
+        task: Any,
+        criteria: Sequence[VerificationCriterion],
+        context: Optional[Mapping[str, Any]],
+        ground_truth_note: Optional[str],
+        extra_instructions: Optional[str],
+    ) -> list[TournamentMatch]:
+        if not requests:
+            return []
+        if len(requests) == 1:
+            return [
+                self._evaluate_match_sync(
+                    requests[0],
+                    task=task,
+                    criteria=criteria,
+                    context=context,
+                    ground_truth_note=ground_truth_note,
+                    extra_instructions=extra_instructions,
+                )
+            ]
+        responses = F.map_gather(
+            self._evaluate_match_sync,
+            args_list=[(match_request,) for match_request in requests],
+            kwargs_list=[
+                {
+                    "task": task,
+                    "criteria": criteria,
+                    "context": context,
+                    "ground_truth_note": ground_truth_note,
+                    "extra_instructions": extra_instructions,
+                }
+                for _ in requests
+            ],
+        )
+        return [self._unwrap_parallel_response(response) for response in responses]
+
+    async def _execute_tournament_batch_async(
+        self,
+        requests: Sequence[TournamentRequest],
+        *,
+        task: Any,
+        criteria: Sequence[VerificationCriterion],
+        context: Optional[Mapping[str, Any]],
+        ground_truth_note: Optional[str],
+        extra_instructions: Optional[str],
+    ) -> list[TournamentMatch]:
+        if not requests:
+            return []
+        if len(requests) == 1:
+            return [
+                await self._evaluate_match_async(
+                    requests[0],
+                    task=task,
+                    criteria=criteria,
+                    context=context,
+                    ground_truth_note=ground_truth_note,
+                    extra_instructions=extra_instructions,
+                )
+            ]
+        responses = await F.amap_gather(
+            self._evaluate_match_async,
+            args_list=[(match_request,) for match_request in requests],
+            kwargs_list=[
+                {
+                    "task": task,
+                    "criteria": criteria,
+                    "context": context,
+                    "ground_truth_note": ground_truth_note,
+                    "extra_instructions": extra_instructions,
+                }
+                for _ in requests
+            ],
+        )
+        return [self._unwrap_parallel_response(response) for response in responses]
+
+    def _build_directed_request_batch(
+        self,
+        *,
+        match_request: TournamentRequest,
+        task: Any,
+        criteria: Sequence[VerificationCriterion],
+        context: Optional[Mapping[str, Any]],
+        ground_truth_note: Optional[str],
+        extra_instructions: Optional[str],
+    ) -> list[VerificationRequest]:
+        label_a = match_request.candidate_a_label
+        label_b = match_request.candidate_b_label
+        candidate_a = match_request.candidates[label_a]
+        candidate_b = match_request.candidates[label_b]
+        request_batch = []
+
+        # Odd repetitions swap the prompt slots, matching the reference
+        # tournament so positional bias cancels within one directed pair.
+        for criterion_index, criterion in enumerate(criteria):
+            for repetition in range(self.n_verifications):
+                if repetition % 2 == 1:
+                    labels = (label_b, label_a)
+                    candidates = {label_b: candidate_b, label_a: candidate_a}
+                else:
+                    labels = (label_a, label_b)
+                    candidates = {label_a: candidate_a, label_b: candidate_b}
+                prompt_input = self._build_prompt_input(
+                    task=task,
+                    criterion=criterion,
+                    candidates=candidates,
+                    context=context,
+                    ground_truth_note=ground_truth_note,
+                    extra_instructions=extra_instructions,
+                )
+                request_kwargs = self._build_request_kwargs(prompt_input)
+                request_batch.append(
+                    VerificationRequest(
+                        criterion_index=criterion_index,
+                        repetition=repetition,
+                        prompt_text=self._coerce_response_text(
+                            request_kwargs["messages"]
+                        ),
+                        request_kwargs=request_kwargs,
+                        labels=labels,
+                    )
+                )
+
+        return request_batch
 
     def _evaluate_match_sync(
         self,
@@ -923,13 +1171,21 @@ class LLMAsVerifier:
         ground_truth_note: Optional[str],
         extra_instructions: Optional[str],
     ) -> TournamentMatch:
-        result = self(
+        request_batch = self._build_directed_request_batch(
+            match_request=match_request,
             task=task,
-            candidates=match_request.candidates,
             criteria=criteria,
             context=context,
             ground_truth_note=ground_truth_note,
             extra_instructions=extra_instructions,
+        )
+        criterion_results = self._execute_request_batch_sync(
+            criteria=criteria,
+            request_batch=request_batch,
+        )
+        result = self._build_result(
+            criterion_results,
+            (match_request.candidate_a_label, match_request.candidate_b_label),
         )
         return TournamentMatch(
             candidate_a_label=match_request.candidate_a_label,
@@ -947,13 +1203,21 @@ class LLMAsVerifier:
         ground_truth_note: Optional[str],
         extra_instructions: Optional[str],
     ) -> TournamentMatch:
-        result = await self.acall(
+        request_batch = self._build_directed_request_batch(
+            match_request=match_request,
             task=task,
-            candidates=match_request.candidates,
             criteria=criteria,
             context=context,
             ground_truth_note=ground_truth_note,
             extra_instructions=extra_instructions,
+        )
+        criterion_results = await self._execute_request_batch_async(
+            criteria=criteria,
+            request_batch=request_batch,
+        )
+        result = self._build_result(
+            criterion_results,
+            (match_request.candidate_a_label, match_request.candidate_b_label),
         )
         return TournamentMatch(
             candidate_a_label=match_request.candidate_a_label,
@@ -972,6 +1236,7 @@ class LLMAsVerifier:
         extra_instructions: Optional[str],
     ) -> list[VerificationRequest]:
         request_batch = []
+        labels = tuple(candidates.keys())
 
         # Each criterion/repetition pair is independent, so we can fan them out
         # concurrently and regroup the attempts deterministically afterward.
@@ -994,6 +1259,7 @@ class LLMAsVerifier:
                             request_kwargs["messages"]
                         ),
                         request_kwargs=request_kwargs,
+                        labels=labels,
                     )
                 )
 
@@ -1004,7 +1270,6 @@ class LLMAsVerifier:
         *,
         criteria: Sequence[VerificationCriterion],
         request_batch: Sequence[VerificationRequest],
-        labels: Sequence[str],
     ) -> list[CriterionVerification]:
         if len(request_batch) == 1:
             responses = (self._call_model_sync(request_batch[0].request_kwargs),)
@@ -1018,7 +1283,6 @@ class LLMAsVerifier:
             criteria=criteria,
             request_batch=request_batch,
             responses=responses,
-            labels=labels,
         )
 
     async def _execute_request_batch_async(
@@ -1026,7 +1290,6 @@ class LLMAsVerifier:
         *,
         criteria: Sequence[VerificationCriterion],
         request_batch: Sequence[VerificationRequest],
-        labels: Sequence[str],
     ) -> list[CriterionVerification]:
         if len(request_batch) == 1:
             responses = (await self._call_model_async(request_batch[0].request_kwargs),)
@@ -1040,7 +1303,6 @@ class LLMAsVerifier:
             criteria=criteria,
             request_batch=request_batch,
             responses=responses,
-            labels=labels,
         )
 
     def _build_criterion_results_from_responses(
@@ -1049,7 +1311,6 @@ class LLMAsVerifier:
         criteria: Sequence[VerificationCriterion],
         request_batch: Sequence[VerificationRequest],
         responses: Sequence[Any],
-        labels: Sequence[str],
     ) -> list[CriterionVerification]:
         attempts_by_criterion = [[] for _ in criteria]
 
@@ -1063,7 +1324,7 @@ class LLMAsVerifier:
                     response=resolved_response,
                     repetition=request.repetition,
                     criterion=criterion,
-                    labels=labels,
+                    labels=request.labels,
                     prompt_text=request.prompt_text,
                 )
             )
@@ -1341,12 +1602,19 @@ class LLMAsVerifier:
         matches: Sequence[TournamentMatch],
         criteria: Sequence[VerificationCriterion],
         n_candidates: int,
+        pivots: int,
+        seed: int,
+        candidate_order: Sequence[str],
     ) -> dict[str, Any]:
         metadata = {
             "n_candidates": n_candidates,
             "n_matches": len(matches),
+            "n_comparisons": len(matches),
             "criteria_ids": [criterion.id for criterion in criteria],
             "n_verifications": self.n_verifications,
+            "pivots": pivots,
+            "seed": seed,
+            "candidate_order": list(candidate_order),
             "verbose": self.verbose,
             **self._model_metadata(),
         }
@@ -1361,14 +1629,40 @@ class LLMAsVerifier:
             ]
         return metadata
 
+    def _build_single_candidate_tournament_result(
+        self,
+        *,
+        label: str,
+        criteria: Sequence[VerificationCriterion],
+        seed: int,
+    ) -> TournamentResult:
+        return TournamentResult(
+            winner=label,
+            wins={label: 1.0},
+            average_scores={label: 1.0},
+            matches=[],
+            metadata=self._build_tournament_metadata(
+                matches=[],
+                criteria=criteria,
+                n_candidates=1,
+                pivots=0,
+                seed=seed,
+                candidate_order=[label],
+            ),
+        )
+
     def _build_tournament_result(
         self,
         *,
         labels: Sequence[str],
         matches: Sequence[TournamentMatch],
         criteria: Sequence[VerificationCriterion],
+        pivots: int,
+        seed: int,
     ) -> TournamentResult:
-        wins = dict.fromkeys(labels, 0.0)
+        positions = {label: index for index, label in enumerate(labels)}
+        weights = [0.0] * len(labels)
+        counts = [0] * len(labels)
         score_history = {label: [] for label in labels}
 
         for match in matches:
@@ -1379,24 +1673,28 @@ class LLMAsVerifier:
             score_history[label_a].append(score_a)
             score_history[label_b].append(score_b)
 
-            if score_a > score_b:
-                wins[label_a] += 1.0
-            elif score_b > score_a:
-                wins[label_b] += 1.0
-            else:
-                wins[label_a] += 0.5
-                wins[label_b] += 0.5
+            probability = ppt.bradley_terry(score_a, score_b)
+            index_a = positions[label_a]
+            index_b = positions[label_b]
+            weights[index_a] += probability
+            counts[index_a] += 1
+            weights[index_b] += 1.0 - probability
+            counts[index_b] += 1
 
+        wins = {
+            label: (weights[index] / counts[index] if counts[index] else 0.0)
+            for index, label in enumerate(labels)
+        }
         average_scores = {
             label: (fmean(history) if history else 0.5)
             for label, history in score_history.items()
         }
-        winner = max(
-            labels,
-            key=lambda label: (wins[label], average_scores[label], label),
+        winner_index = max(
+            range(len(labels)),
+            key=lambda index: (wins[labels[index]], -index),
         )
         return TournamentResult(
-            winner=winner,
+            winner=labels[winner_index],
             wins=wins,
             average_scores=average_scores,
             matches=list(matches),
@@ -1404,6 +1702,9 @@ class LLMAsVerifier:
                 matches=matches,
                 criteria=criteria,
                 n_candidates=len(labels),
+                pivots=pivots,
+                seed=seed,
+                candidate_order=labels,
             ),
         )
 

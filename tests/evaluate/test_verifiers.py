@@ -234,13 +234,13 @@ class DynamicPairwiseModel(BaseModel, ChatCompletionModel):
         prompt = kwargs["messages"]
         token_a = "T"
         token_b = "T"
-        if "Candidate A (best):\nbest" in prompt:
+        if "**Trajectory A:**\nbest" in prompt:
             token_a = "A"
-        elif "Candidate B (best):\nbest" in prompt:
+        elif "**Trajectory B:**\nbest" in prompt:
             token_b = "A"
-        elif "Candidate A (okay):\nokay" in prompt:
+        elif "**Trajectory A:**\nokay" in prompt:
             token_a = "H"
-        elif "Candidate B (okay):\nokay" in prompt:
+        elif "**Trajectory B:**\nokay" in prompt:
             token_b = "H"
         return _make_pairwise_response(
             f"Analysis\n<score_A>{token_a}</score_A>\n<score_B>{token_b}</score_B>",
@@ -313,7 +313,7 @@ class ConcurrentTrackingModel(BaseModel, ChatCompletionModel):
 
 
 class TestLLMAsVerifier:
-    def test_default_prompt_builder_uses_single_score_token_examples(self):
+    def test_default_prompt_builder_matches_reference_scale_and_tags(self):
         prompt = default_prompt_builder(
             VerificationPromptInput(
                 task="What is 2 + 2?",
@@ -323,9 +323,28 @@ class TestLLMAsVerifier:
             )
         )
 
-        assert "<score>A</score>" in prompt
-        assert "Do not output the scale name" in prompt
-        assert "Use a single token from A to T." in prompt
+        assert "**Rating Scale:**" in prompt
+        assert "clearly and completely succeeded with verified output" in prompt
+        assert "**Evaluation Guideline — Correctness:**" in prompt
+        assert "<score> LETTER_A_TO_T </score>" in prompt
+        assert "Begin your analysis now." in prompt
+
+    def test_pairwise_prompt_matches_reference_layout(self):
+        prompt = default_prompt_builder(
+            VerificationPromptInput(
+                task="Which answer is correct?",
+                criterion=CRITERION,
+                candidates={"a": "4", "b": "5"},
+                score_scale=ScoreScale.letter(),
+            )
+        )
+
+        assert "You will see a task description and two agent trajectories" in prompt
+        assert "**Trajectory A:**\n4" in prompt
+        assert "**Trajectory B:**\n5" in prompt
+        assert "<score_A> LETTER_A_TO_T </score_A>" in prompt
+        assert "<score_B> LETTER_A_TO_T </score_B>" in prompt
+        assert prompt.index("**Evaluation Guideline") > prompt.index("**Task:**")
 
     @pytest.mark.parametrize(
         ("raw_token", "expected"),
@@ -889,7 +908,7 @@ class TestLLMAsVerifier:
         assert model.max_active_calls > 1
         assert len(model.calls) == 4
 
-    def test_select_best_runs_round_robin(self):
+    def test_select_best_runs_probabilistic_pivot_tournament(self):
         verifier = LLMAsVerifier(
             model=DynamicPairwiseModel(),
             criteria=[CRITERION],
@@ -906,8 +925,86 @@ class TestLLMAsVerifier:
 
         assert result.winner == "best"
         assert result.ranking[0] == "best"
-        assert len(result.matches) == 3
-        assert result.wins["best"] == 2.0
+        assert result.wins["best"] > result.wins["okay"]
+        assert result.wins["okay"] > result.wins["bad"]
+        assert len(result.matches) == 6
+        assert result.metadata["n_comparisons"] == 6
+        assert result.metadata["pivots"] == 2
+        assert result.metadata["seed"] == 0
+
+    def test_select_best_supports_single_candidate(self):
+        verifier = LLMAsVerifier(
+            model=DynamicPairwiseModel(),
+            criteria=[CRITERION],
+        )
+
+        result = verifier.select_best(
+            task="Pick the strongest final answer.",
+            candidates={"only": "answer"},
+        )
+
+        assert result.winner == "only"
+        assert result.ranking == ["only"]
+        assert result.wins == {"only": 1.0}
+        assert result.matches == []
+        assert result.metadata["n_comparisons"] == 0
+
+    def test_select_best_pivots_and_seed_are_reproducible(self):
+        verifier = LLMAsVerifier(
+            model=DynamicPairwiseModel(),
+            criteria=[CRITERION],
+        )
+
+        first = verifier.select_best(
+            task="Pick the strongest final answer.",
+            candidates={"best": "best", "okay": "okay", "bad": "bad"},
+            pivots=1,
+            seed=7,
+        )
+        second = verifier.select_best(
+            task="Pick the strongest final answer.",
+            candidates={"best": "best", "okay": "okay", "bad": "bad"},
+            pivots=1,
+            seed=7,
+        )
+
+        assert first.winner == second.winner == "best"
+        assert first.wins == second.wins
+        assert [
+            (match.candidate_a_label, match.candidate_b_label)
+            for match in first.matches
+        ] == [
+            (match.candidate_a_label, match.candidate_b_label)
+            for match in second.matches
+        ]
+
+    def test_select_best_alternates_slots_for_repeated_verifications(self):
+        model = MockChatModel(
+            [
+                _make_pairwise_response(
+                    "Analysis\n<score_A>A</score_A>\n<score_B>T</score_B>",
+                    token_a="A",
+                    token_b="T",
+                )
+                for _ in range(4)
+            ]
+        )
+        verifier = LLMAsVerifier(
+            model=model,
+            criteria=[CRITERION],
+            n_verifications=2,
+        )
+
+        result = verifier.select_best(
+            task="Pick the strongest final answer.",
+            candidates={"first": "one", "second": "two"},
+        )
+
+        assert result.winner == "first"
+        assert len(model.calls) == 4
+        prompts = [call["messages"] for call in model.calls]
+        assert sum("**Trajectory A:**\none" in p for p in prompts) == 2
+        assert sum("**Trajectory A:**\ntwo" in p for p in prompts) == 2
 
     def test_select_best_executes_matches_concurrently(self):
         model = ConcurrentTrackingModel(
@@ -917,7 +1014,7 @@ class TestLLMAsVerifier:
                     token_a="A",
                     token_b="T",
                 )
-                for _ in range(3)
+                for _ in range(2)
             ]
         )
         verifier = LLMAsVerifier(
@@ -927,16 +1024,12 @@ class TestLLMAsVerifier:
 
         result = verifier.select_best(
             task="Pick the strongest final answer.",
-            candidates={
-                "best": "best",
-                "okay": "okay",
-                "bad": "bad",
-            },
+            candidates={"best": "best", "bad": "bad"},
         )
 
         assert result.winner == "best"
         assert model.max_active_calls > 1
-        assert len(model.calls) == 3
+        assert len(model.calls) == 2
 
     def test_select_best_verbose_mode_aggregates_match_outputs(self):
         verifier = LLMAsVerifier(
@@ -955,7 +1048,7 @@ class TestLLMAsVerifier:
         )
 
         assert result.metadata["verbose"] is True
-        assert len(result.metadata["raw_outputs"]) == 3
+        assert len(result.metadata["raw_outputs"]) == 6
         assert result.metadata["raw_outputs"][0]["outputs"]
 
     @pytest.mark.asyncio
@@ -967,7 +1060,7 @@ class TestLLMAsVerifier:
                     token_a="A",
                     token_b="T",
                 )
-                for _ in range(3)
+                for _ in range(2)
             ]
         )
         verifier = LLMAsVerifier(
@@ -977,16 +1070,12 @@ class TestLLMAsVerifier:
 
         result = await verifier.aselect_best(
             task="Pick the strongest final answer.",
-            candidates={
-                "best": "best",
-                "okay": "okay",
-                "bad": "bad",
-            },
+            candidates={"best": "best", "bad": "bad"},
         )
 
         assert result.winner == "best"
         assert model.max_active_calls > 1
-        assert len(model.calls) == 3
+        assert len(model.calls) == 2
 
     def test_call_rejects_more_than_two_candidates(self):
         verifier = LLMAsVerifier(

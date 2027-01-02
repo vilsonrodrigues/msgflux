@@ -73,7 +73,7 @@ print(result.scores)   # {"paris_answer": ..., "lyon_answer": ...}
 Pairwise mode is the natural building block for trajectory comparison and
 candidate selection.
 
-## Round-Robin Selection
+## Probabilistic Pivot Tournament Selection
 
 For tasks with multiple candidates, use `select_best`:
 
@@ -85,6 +85,8 @@ tournament = verifier.select_best(
         "draft_2": "Answer two",
         "draft_3": "Answer three",
     },
+    pivots=2,  # top-k pivots; cost grows as O(Nk)
+    seed=0,    # deterministic random ring pass
 )
 
 print(tournament.winner)
@@ -92,8 +94,20 @@ print(tournament.ranking)
 print(tournament.wins)
 ```
 
-This runs pairwise comparisons across all candidates and selects the winner by
-round-robin wins, using average verifier score as a tiebreaker.
+This runs the LLM-as-a-Verifier
+[Probabilistic Pivot Tournament](https://llm-as-a-verifier.com/docs/advanced_features/pivot_tournament.html):
+
+- a random ring pass scores adjacent directed pairs so each candidate appears
+  in both the A and B prompt slots
+- the top-`pivots` candidates by ring-pass mean preference become pivots
+- pivot rounds score non-pivot-versus-pivot and pivot-versus-pivot pairs
+- continuous rewards become Bradley-Terry soft wins
+  (`p = sigmoid(R_a - R_b)`) and are aggregated as normalized mean preference
+  `w_i / c_i`
+
+`tournament.wins` contains that normalized mean preference `w_i / c_i` per
+candidate. Repeated verifications alternate the A/B prompt slots on odd
+repetitions, canceling positional bias within each directed comparison.
 
 ## API Shape
 
@@ -114,7 +128,8 @@ pairwise = verifier(
 )
 ```
 
-Use `select_best` or `aselect_best` when you have more than `2` candidates:
+Use `select_best` or `aselect_best` for multi-candidate selection. A single
+candidate is returned directly as the winner with no verifier calls:
 
 ```python
 tournament = verifier.select_best(
